@@ -74,3 +74,8 @@ adb -s $DEV shell 'logcat -c; am start -n cn.axi.psportal/.PortalLauncherActivit
 adb shell settings put secure enabled_accessibility_services com.playstation.qlite.services.audioservicehost/com.playstation.qlite.services.keydispatch.KeyDispatchService
 adb uninstall cn.axi.psportal
 ```
+
+---
+
+## License
+本项目基于 [MIT License](LICENSE) 开源。
