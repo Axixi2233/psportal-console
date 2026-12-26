@@ -49,6 +49,8 @@ final class PortalSystemHelper {
     private static final String TAG = "PortalConsole";
     static final String STOCK_HOME_PACKAGE = "com.playstation.qlite.qmaster";
     static final String STOCK_HOME_ACTIVITY = "com.playstation.qlite.qmaster.MainActivity";
+    static final String SONY_KEY_DISPATCH_SERVICE =
+            "com.playstation.qlite.services.audioservicehost/com.playstation.qlite.services.keydispatch.KeyDispatchService";
 
     static final int[] TIMEOUT_OPTIONS_MS = {
             60_000,
@@ -140,9 +142,67 @@ final class PortalSystemHelper {
     static final String CAPTIVE_OTHER_FALLBACK_URLS =
             "http://connect.rom.miui.com/generate_204,http://connectivitycheck.platform.hicloud.com/generate_204";
 
+    static boolean ensureHotkeyAccessibilityEnabled(Context context) {
+        if (!hasWriteSecureSettings(context)) {
+            return false;
+        }
+        String selfService = context.getPackageName() + "/" + PortalHotkeyService.class.getName();
+        String current = Settings.Secure.getString(
+                context.getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        String next;
+        if (current == null || current.trim().isEmpty()) {
+            next = SONY_KEY_DISPATCH_SERVICE + ":" + selfService;
+        } else if (current.contains(selfService)) {
+            next = current;
+        } else {
+            next = current + ":" + selfService;
+        }
+        try {
+            boolean changed = !next.equals(current);
+            if (changed) {
+                Settings.Secure.putString(
+                        context.getContentResolver(),
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                        next);
+            }
+            if (Settings.Secure.getInt(context.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1) {
+                Settings.Secure.putInt(context.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+                changed = true;
+            }
+            if (changed) {
+                Log.i(TAG, "Restored enabled_accessibility_services -> " + next);
+            }
+            return true;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Failed to restore enabled_accessibility_services", e);
+            return false;
+        }
+    }
+
+    static void restoreBootState(Context context, String reason) {
+        boolean a11yOk = ensureHotkeyAccessibilityEnabled(context);
+
+        int preferredTimeout = PortalPrefs.getPreferredScreenTimeoutMs(context);
+        int currentTimeout = getScreenOffTimeoutMs(context);
+        if (preferredTimeout >= 30_000 && currentTimeout != preferredTimeout && hasWriteSettings(context)) {
+            setScreenOffTimeoutMs(context, preferredTimeout);
+            Log.i(TAG, "Restored screen_off_timeout=" + preferredTimeout + " (" + reason + ")");
+        }
+
+        if (PortalPrefs.isAutoWifiAdbEnabled(context)
+                && hasWriteSecureSettings(context)
+                && isWifiConnected(context)
+                && !isWifiAdbEnabled(context)) {
+            setWifiAdbEnabled(context, true);
+            Log.i(TAG, "Restored adb_wifi_enabled=1 (" + reason + ")");
+        }
+        Log.i(TAG, "restoreBootState(" + reason + ") a11yOk=" + a11yOk);
+    }
+
     static boolean isDomesticCaptivePortal(Context context) {
-        String httpsUrl = Settings.Global.getString(context.getContentResolver(), "captive_portal_https_url");
-        return httpsUrl != null && httpsUrl.contains("connect.rom.miui.com");
+        String httpUrl = Settings.Global.getString(context.getContentResolver(), "captive_portal_http_url");
+        return httpUrl != null && httpUrl.contains("connect.rom.miui.com");
     }
 
     static boolean setDomesticCaptivePortal(Context context, boolean enableDomestic) {
@@ -152,11 +212,15 @@ final class PortalSystemHelper {
         }
         try {
             if (enableDomestic) {
+                // Use HTTP-only probe so domestic Wi-Fi passes AND unmodified ESP32 APs
+                // (whose TLS cert only covers Google SANs) also validate via /generate_204.
+                Settings.Global.putInt(context.getContentResolver(), "captive_portal_use_https", 0);
                 Settings.Global.putString(context.getContentResolver(), "captive_portal_http_url", CAPTIVE_HTTP_URL);
                 Settings.Global.putString(context.getContentResolver(), "captive_portal_https_url", CAPTIVE_HTTPS_URL);
                 Settings.Global.putString(context.getContentResolver(), "captive_portal_fallback_url", CAPTIVE_FALLBACK_URL);
                 Settings.Global.putString(context.getContentResolver(), "captive_portal_other_fallback_urls", CAPTIVE_OTHER_FALLBACK_URLS);
             } else {
+                Settings.Global.putString(context.getContentResolver(), "captive_portal_use_https", null);
                 Settings.Global.putString(context.getContentResolver(), "captive_portal_http_url", null);
                 Settings.Global.putString(context.getContentResolver(), "captive_portal_https_url", null);
                 Settings.Global.putString(context.getContentResolver(), "captive_portal_fallback_url", null);

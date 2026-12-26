@@ -135,6 +135,7 @@ public final class PortalLauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        PortalSystemHelper.restoreBootState(this, "activity_resume");
         refreshAll(false);
         startNsdDiscovery();
         mainHandler.removeCallbacks(periodicStatusRunnable);
@@ -989,8 +990,9 @@ public final class PortalLauncherActivity extends Activity {
         int current = PortalSystemHelper.getScreenOffTimeoutMs(this);
         int next = PortalSystemHelper.nextTimeoutMs(current);
         if (PortalSystemHelper.setScreenOffTimeoutMs(this, next)) {
+            PortalPrefs.setPreferredScreenTimeoutMs(this, next);
             updateTopStatus();
-            showBanner("息屏时间已设为 " + PortalSystemHelper.formatTimeout(next), false);
+            showBanner("息屏时间已设为 " + PortalSystemHelper.formatTimeout(next) + "（重启后自动恢复）", false);
         } else {
             showBanner("修改息屏时间失败", true);
         }

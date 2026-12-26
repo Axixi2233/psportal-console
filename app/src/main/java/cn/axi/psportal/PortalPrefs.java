@@ -9,6 +9,7 @@ import android.content.SharedPreferences;
 final class PortalPrefs {
     private static final String PREF_NAME = "portal_console_prefs";
     private static final String KEY_AUTO_WIFI_ADB = "auto_wifi_adb";
+    private static final String KEY_SCREEN_TIMEOUT_MS = "screen_timeout_ms";
 
     private PortalPrefs() {
     }
@@ -24,5 +25,13 @@ final class PortalPrefs {
 
     static void setAutoWifiAdbEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_AUTO_WIFI_ADB, enabled).apply();
+    }
+
+    static int getPreferredScreenTimeoutMs(Context context) {
+        return prefs(context).getInt(KEY_SCREEN_TIMEOUT_MS, 300_000);
+    }
+
+    static void setPreferredScreenTimeoutMs(Context context, int timeoutMs) {
+        prefs(context).edit().putInt(KEY_SCREEN_TIMEOUT_MS, timeoutMs).apply();
     }
 }
