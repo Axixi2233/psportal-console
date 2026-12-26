@@ -1,0 +1,68 @@
+plugins {
+    id 'com.android.application'
+}
+
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+
+def resolveSigningProp = { String propKey, String envKey ->
+    def value = localProps.getProperty(propKey)
+    if (value == null || value.trim().isEmpty()) {
+        value = System.getenv(envKey)
+    }
+    return value != null ? value.trim() : null
+}
+
+def customStoreFilePath = resolveSigningProp('signing.storeFile', 'SIGNING_STORE_FILE')
+def customStorePassword = resolveSigningProp('signing.storePassword', 'SIGNING_STORE_PASSWORD')
+def customKeyAlias = resolveSigningProp('signing.keyAlias', 'SIGNING_KEY_ALIAS')
+def customKeyPassword = resolveSigningProp('signing.keyPassword', 'SIGNING_KEY_PASSWORD')
+def customStoreFile = customStoreFilePath ? file(customStoreFilePath) : null
+def hasCustomSigning = customStoreFile != null && customStoreFile.exists()
+        && customStorePassword && customKeyAlias && customKeyPassword
+
+android {
+    namespace 'cn.axi.psportal'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "cn.axi.psportal"
+        minSdk 26
+        targetSdk 33
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    if (hasCustomSigning) {
+        signingConfigs {
+            custom {
+                storeFile customStoreFile
+                storePassword customStorePassword
+                keyAlias customKeyAlias
+                keyPassword customKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (hasCustomSigning) {
+                signingConfig signingConfigs.custom
+            }
+            minifyEnabled false
+        }
+        debug {
+            if (hasCustomSigning) {
+                signingConfig signingConfigs.custom
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+}

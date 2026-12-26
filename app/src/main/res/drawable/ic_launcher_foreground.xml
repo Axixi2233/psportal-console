@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.76"
+        android:scaleY="0.76">
+
+        <!-- Left DualSense-style Portal grip -->
+        <path
+            android:fillColor="#E2E8F0"
+            android:pathData="M31,37 L25.5,37 C21.5,37 19,40.5 18.2,45.5 L16.2,63.5 C15.7,68.2 18.5,71.8 22.6,71.8 C25.8,71.8 28.2,69.6 29.4,65.8 L31,61 Z" />
+
+        <!-- Right DualSense-style Portal grip -->
+        <path
+            android:fillColor="#E2E8F0"
+            android:pathData="M77,37 L82.5,37 C86.5,37 89,40.5 89.8,45.5 L91.8,63.5 C92.3,68.2 89.5,71.8 85.4,71.8 C82.2,71.8 79.8,69.6 78.6,65.8 L77,61 Z" />
+
+        <!-- Left grip thumbstick -->
+        <path
+            android:fillColor="#334155"
+            android:pathData="M24,49.5 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+        <path
+            android:fillColor="#60A5FA"
+            android:pathData="M24,49.5 m-1.4,0 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0" />
+
+        <!-- Right grip thumbstick -->
+        <path
+            android:fillColor="#334155"
+            android:pathData="M84,49.5 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+        <path
+            android:fillColor="#60A5FA"
+            android:pathData="M84,49.5 m-1.4,0 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0" />
+
+        <!-- Center 16:9 Portal screen frame -->
+        <path
+            android:fillColor="#0B1120"
+            android:pathData="M34,34 L74,34 C76.2,34 78,35.8 78,38 L78,66 C78,68.2 76.2,70 74,70 L34,70 C31.8,70 30,68.2 30,66 L30,38 C30,35.8 31.8,34 34,34 Z"
+            android:strokeWidth="2.4"
+            android:strokeColor="#60A5FA" />
+
+        <!-- 2x2 Launcher App Grid inside the Portal screen -->
+        <path
+            android:fillColor="#38BDF8"
+            android:pathData="M39.5,41 L49.5,41 C50.9,41 52,42.1 52,43.5 L52,48.5 C52,49.9 50.9,51 49.5,51 L39.5,51 C38.1,51 37,49.9 37,48.5 L37,43.5 C37,42.1 38.1,41 39.5,41 Z" />
+        <path
+            android:fillColor="#E2E8F0"
+            android:pathData="M58.5,41 L68.5,41 C69.9,41 71,42.1 71,43.5 L71,48.5 C71,49.9 69.9,51 68.5,51 L58.5,51 C57.1,51 56,49.9 56,48.5 L56,43.5 C56,42.1 57.1,41 58.5,41 Z" />
+        <path
+            android:fillColor="#94A3B8"
+            android:pathData="M39.5,54 L49.5,54 C50.9,54 52,55.1 52,56.5 L52,61.5 C52,62.9 50.9,64 49.5,64 L39.5,64 C38.1,64 37,62.9 37,61.5 L37,56.5 C37,55.1 38.1,54 39.5,54 Z" />
+        <path
+            android:fillColor="#60A5FA"
+            android:pathData="M58.5,54 L68.5,54 C69.9,54 71,55.1 71,56.5 L71,61.5 C71,62.9 69.9,64 68.5,64 L58.5,64 C57.1,64 56,62.9 56,61.5 L56,56.5 C56,55.1 57.1,54 58.5,54 Z" />
+    </group>
+</vector>

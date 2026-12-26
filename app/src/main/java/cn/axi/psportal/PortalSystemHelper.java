@@ -1,0 +1,489 @@
+package cn.axi.psportal;
+
+import android.Manifest;
+import android.app.ActivityManager;
+import android.app.AppOpsManager;
+import android.app.usage.UsageStats;
+import android.app.usage.UsageStatsManager;
+import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.drawable.Drawable;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.BatteryManager;
+import android.os.Environment;
+import android.os.Process;
+import android.os.StatFs;
+import android.provider.Settings;
+import android.util.Log;
+
+import java.io.File;
+import java.lang.reflect.Method;
+import java.util.Locale;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * System, app-listing, background process stopping, and wireless ADB helpers for PS Portal.
+ */
+final class PortalSystemHelper {
+    private static final String TAG = "PortalConsole";
+    static final String STOCK_HOME_PACKAGE = "com.playstation.qlite.qmaster";
+    static final String STOCK_HOME_ACTIVITY = "com.playstation.qlite.qmaster.MainActivity";
+
+    static final int[] TIMEOUT_OPTIONS_MS = {
+            60_000,
+            300_000,
+            600_000,
+            1_800_000
+    };
+
+    static final class AppEntry {
+        final String packageName;
+        final String activityName;
+        final String label;
+        final Drawable icon;
+        long lastTimeUsed;
+
+        AppEntry(String packageName, String activityName, String label, Drawable icon) {
+            this.packageName = packageName;
+            this.activityName = activityName;
+            this.label = label;
+            this.icon = icon;
+        }
+    }
+
+    private PortalSystemHelper() {
+    }
+
+    static boolean hasWriteSecureSettings(Context context) {
+        return context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static boolean hasWriteSettings(Context context) {
+        return Settings.System.canWrite(context);
+    }
+
+    static boolean hasUsageStatsPermission(Context context) {
+        AppOpsManager appOps = (AppOpsManager) context.getSystemService(Context.APP_OPS_SERVICE);
+        if (appOps == null) {
+            return false;
+        }
+        int mode = appOps.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                context.getPackageName());
+        return mode == AppOpsManager.MODE_ALLOWED;
+    }
+
+    static boolean isWifiConnected(Context context) {
+        ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return false;
+        }
+        Network active = cm.getActiveNetwork();
+        if (active == null) {
+            return false;
+        }
+        NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+    }
+
+    static boolean isWifiAdbEnabled(Context context) {
+        return Settings.Global.getInt(context.getContentResolver(), "adb_wifi_enabled", 0) == 1;
+    }
+
+    static boolean setWifiAdbEnabled(Context context, boolean enabled) {
+        if (!hasWriteSecureSettings(context)) {
+            Log.w(TAG, "Missing WRITE_SECURE_SETTINGS; cannot toggle adb_wifi_enabled");
+            return false;
+        }
+        try {
+            if (enabled) {
+                Settings.Global.putInt(context.getContentResolver(), "adb_allowed_connection_time", 0);
+            }
+            boolean ok = Settings.Global.putInt(
+                    context.getContentResolver(),
+                    "adb_wifi_enabled",
+                    enabled ? 1 : 0);
+            Log.i(TAG, "Set adb_wifi_enabled=" + (enabled ? 1 : 0) + " ok=" + ok);
+            return ok;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Failed to update adb_wifi_enabled", e);
+            return false;
+        }
+    }
+
+    static final String CAPTIVE_HTTP_URL = "http://connect.rom.miui.com/generate_204";
+    static final String CAPTIVE_HTTPS_URL = "https://connect.rom.miui.com/generate_204";
+    static final String CAPTIVE_FALLBACK_URL = "http://connectivitycheck.platform.hicloud.com/generate_204";
+    static final String CAPTIVE_OTHER_FALLBACK_URLS =
+            "http://connect.rom.miui.com/generate_204,http://connectivitycheck.platform.hicloud.com/generate_204";
+
+    static boolean isDomesticCaptivePortal(Context context) {
+        String httpsUrl = Settings.Global.getString(context.getContentResolver(), "captive_portal_https_url");
+        return httpsUrl != null && httpsUrl.contains("connect.rom.miui.com");
+    }
+
+    static boolean setDomesticCaptivePortal(Context context, boolean enableDomestic) {
+        if (!hasWriteSecureSettings(context)) {
+            Log.w(TAG, "Missing WRITE_SECURE_SETTINGS; cannot update captive portal URLs");
+            return false;
+        }
+        try {
+            if (enableDomestic) {
+                Settings.Global.putString(context.getContentResolver(), "captive_portal_http_url", CAPTIVE_HTTP_URL);
+                Settings.Global.putString(context.getContentResolver(), "captive_portal_https_url", CAPTIVE_HTTPS_URL);
+                Settings.Global.putString(context.getContentResolver(), "captive_portal_fallback_url", CAPTIVE_FALLBACK_URL);
+                Settings.Global.putString(context.getContentResolver(), "captive_portal_other_fallback_urls", CAPTIVE_OTHER_FALLBACK_URLS);
+            } else {
+                Settings.Global.putString(context.getContentResolver(), "captive_portal_http_url", null);
+                Settings.Global.putString(context.getContentResolver(), "captive_portal_https_url", null);
+                Settings.Global.putString(context.getContentResolver(), "captive_portal_fallback_url", null);
+                Settings.Global.putString(context.getContentResolver(), "captive_portal_other_fallback_urls", null);
+            }
+            Log.i(TAG, "Updated captive portal domestic=" + enableDomestic);
+            return true;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Failed to update captive portal settings", e);
+            return false;
+        }
+    }
+
+    static int getScreenOffTimeoutMs(Context context) {
+        return Settings.System.getInt(
+                context.getContentResolver(),
+                Settings.System.SCREEN_OFF_TIMEOUT,
+                300_000);
+    }
+
+    static boolean setScreenOffTimeoutMs(Context context, int timeoutMs) {
+        if (!hasWriteSettings(context)) {
+            Log.w(TAG, "Missing WRITE_SETTINGS; cannot change screen_off_timeout");
+            return false;
+        }
+        try {
+            return Settings.System.putInt(
+                    context.getContentResolver(),
+                    Settings.System.SCREEN_OFF_TIMEOUT,
+                    timeoutMs);
+        } catch (SecurityException e) {
+            Log.w(TAG, "Failed to change screen_off_timeout", e);
+            return false;
+        }
+    }
+
+    static int nextTimeoutMs(int currentMs) {
+        for (int i = 0; i < TIMEOUT_OPTIONS_MS.length; i++) {
+            if (currentMs < TIMEOUT_OPTIONS_MS[i]) {
+                return TIMEOUT_OPTIONS_MS[i];
+            }
+            if (currentMs == TIMEOUT_OPTIONS_MS[i]) {
+                return TIMEOUT_OPTIONS_MS[(i + 1) % TIMEOUT_OPTIONS_MS.length];
+            }
+        }
+        return TIMEOUT_OPTIONS_MS[0];
+    }
+
+    static String formatTimeout(int timeoutMs) {
+        if (timeoutMs < 60_000) {
+            return (timeoutMs / 1000) + "秒";
+        }
+        return (timeoutMs / 60_000) + "分钟";
+    }
+
+    static String getWifiIpAddress(Context context) {
+        ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null) {
+            Network active = cm.getActiveNetwork();
+            if (active != null) {
+                LinkProperties lp = cm.getLinkProperties(active);
+                if (lp != null) {
+                    for (LinkAddress la : lp.getLinkAddresses()) {
+                        InetAddress addr = la.getAddress();
+                        if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                            return addr.getHostAddress();
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = iface.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        return addr.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    static String getSystemProperty(String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method get = sp.getMethod("get", String.class, String.class);
+            Object val = get.invoke(null, key, "");
+            return val instanceof String ? ((String) val).trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    static String getBatteryText(Context context) {
+        int level = -1;
+        boolean charging = false;
+        Intent status = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (status != null) {
+            int rawLevel = status.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = status.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+            if (rawLevel >= 0 && scale > 0) {
+                level = (rawLevel * 100) / scale;
+            }
+            int state = status.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            charging = state == BatteryManager.BATTERY_STATUS_CHARGING
+                    || state == BatteryManager.BATTERY_STATUS_FULL;
+        }
+        if (level < 0) {
+            BatteryManager bm = (BatteryManager) context.getSystemService(Context.BATTERY_SERVICE);
+            if (bm != null) {
+                level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+            }
+        }
+        if (level < 0) {
+            return "--%";
+        }
+        return (charging ? "⚡ " : "") + level + "%";
+    }
+
+    static String getStorageText() {
+        try {
+            File dataDir = Environment.getDataDirectory();
+            StatFs stat = new StatFs(dataDir.getPath());
+            long availBytes = stat.getAvailableBytes();
+            long totalBytes = stat.getTotalBytes();
+            return "存储 " + formatGigabytes(availBytes) + "/" + formatGigabytes(totalBytes) + " GB可用";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String formatGigabytes(long bytes) {
+        double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+        return String.format(Locale.US, "%.1f", gb);
+    }
+
+    static List<AppEntry> loadUserApps(Context context) {
+        PackageManager pm = context.getPackageManager();
+        Intent query = new Intent(Intent.ACTION_MAIN);
+        query.addCategory(Intent.CATEGORY_LAUNCHER);
+
+        List<ResolveInfo> resolved = pm.queryIntentActivities(query, 0);
+        String selfPkg = context.getPackageName();
+        Set<String> seenPackages = new HashSet<>();
+        List<AppEntry> result = new ArrayList<>();
+
+        for (ResolveInfo ri : resolved) {
+            if (ri.activityInfo == null || ri.activityInfo.applicationInfo == null) {
+                continue;
+            }
+            ApplicationInfo ai = ri.activityInfo.applicationInfo;
+            String pkg = ri.activityInfo.packageName;
+            if (pkg.equals(selfPkg) || seenPackages.contains(pkg)) {
+                continue;
+            }
+            boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+            if (isSystem) {
+                continue;
+            }
+            seenPackages.add(pkg);
+            CharSequence rawLabel = ri.loadLabel(pm);
+            String label = rawLabel != null ? rawLabel.toString().trim() : pkg;
+            Drawable icon = ri.loadIcon(pm);
+            result.add(new AppEntry(pkg, ri.activityInfo.name, label, icon));
+        }
+
+        Map<String, Long> usageMap = queryRecentUsageMap(context);
+        for (AppEntry entry : result) {
+            Long ts = usageMap.get(entry.packageName);
+            if (ts != null) {
+                entry.lastTimeUsed = ts;
+            }
+        }
+
+        Collections.sort(result, new Comparator<AppEntry>() {
+            @Override
+            public int compare(AppEntry a, AppEntry b) {
+                if (a.lastTimeUsed != b.lastTimeUsed) {
+                    return Long.compare(b.lastTimeUsed, a.lastTimeUsed);
+                }
+                return a.label.compareToIgnoreCase(b.label);
+            }
+        });
+        return result;
+    }
+
+    static List<AppEntry> extractRecentApps(List<AppEntry> allUserApps, int limit) {
+        List<AppEntry> recent = new ArrayList<>();
+        for (AppEntry entry : allUserApps) {
+            if (entry.lastTimeUsed > 0L) {
+                recent.add(entry);
+                if (recent.size() >= limit) {
+                    break;
+                }
+            }
+        }
+        return recent;
+    }
+
+    private static Map<String, Long> queryRecentUsageMap(Context context) {
+        Map<String, Long> map = new HashMap<>();
+        if (!hasUsageStatsPermission(context)) {
+            return map;
+        }
+        UsageStatsManager usm = (UsageStatsManager) context.getSystemService(Context.USAGE_STATS_SERVICE);
+        if (usm == null) {
+            return map;
+        }
+        long now = System.currentTimeMillis();
+        List<UsageStats> stats = usm.queryUsageStats(
+                UsageStatsManager.INTERVAL_DAILY,
+                now - 24L * 60L * 60L * 1000L,
+                now);
+        if (stats == null || stats.isEmpty()) {
+            stats = usm.queryUsageStats(
+                    UsageStatsManager.INTERVAL_WEEKLY,
+                    now - 7L * 24L * 60L * 60L * 1000L,
+                    now);
+        }
+        if (stats == null) {
+            return map;
+        }
+        for (UsageStats s : stats) {
+            if (s == null || s.getLastTimeUsed() <= 0L) {
+                continue;
+            }
+            Long existing = map.get(s.getPackageName());
+            if (existing == null || s.getLastTimeUsed() > existing) {
+                map.put(s.getPackageName(), s.getLastTimeUsed());
+            }
+        }
+        return map;
+    }
+
+    static String formatRelativeTime(long timestampMs) {
+        if (timestampMs <= 0L) {
+            return "";
+        }
+        long diffSec = Math.max(0L, (System.currentTimeMillis() - timestampMs) / 1000L);
+        if (diffSec < 60L) {
+            return "刚刚";
+        }
+        long diffMin = diffSec / 60L;
+        if (diffMin < 60L) {
+            return diffMin + "分钟前";
+        }
+        long diffHour = diffMin / 60L;
+        if (diffHour < 24L) {
+            return diffHour + "小时前";
+        }
+        return (diffHour / 24L) + "天前";
+    }
+
+    static boolean launchApp(Context context, AppEntry entry) {
+        Intent intent = new Intent(Intent.ACTION_MAIN);
+        intent.addCategory(Intent.CATEGORY_LAUNCHER);
+        intent.setComponent(new ComponentName(entry.packageName, entry.activityName));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        try {
+            context.startActivity(intent);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Log.w(TAG, "Failed to launch " + entry.packageName, e);
+            return false;
+        }
+    }
+
+    static boolean launchStockHome(Context context) {
+        Intent intent = new Intent(Intent.ACTION_MAIN);
+        intent.addCategory(Intent.CATEGORY_LAUNCHER);
+        intent.setComponent(new ComponentName(STOCK_HOME_PACKAGE, STOCK_HOME_ACTIVITY));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+        try {
+            context.startActivity(intent);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                context.startActivity(home);
+                return true;
+            } catch (Exception ex) {
+                Log.w(TAG, "Failed to launch stock PS Portal home", ex);
+                return false;
+            }
+        }
+    }
+
+    static boolean stopAppBackground(Context context, String packageName) {
+        ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null) {
+            return false;
+        }
+        try {
+            am.killBackgroundProcesses(packageName);
+            Log.i(TAG, "killBackgroundProcesses: " + packageName);
+            return true;
+        } catch (SecurityException e) {
+            Log.w(TAG, "killBackgroundProcesses failed for " + packageName, e);
+            return false;
+        }
+    }
+
+    static int stopAllUserApps(Context context, List<AppEntry> userApps) {
+        ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null || userApps == null) {
+            return 0;
+        }
+        int count = 0;
+        for (AppEntry entry : userApps) {
+            try {
+                am.killBackgroundProcesses(entry.packageName);
+                count++;
+            } catch (SecurityException ignored) {
+            }
+        }
+        Log.i(TAG, "killBackgroundProcesses all user apps count=" + count);
+        return count;
+    }
+}

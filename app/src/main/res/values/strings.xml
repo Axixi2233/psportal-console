@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Portal 控制台</string>
+    <string name="service_label">Portal 快捷键与控制台服务</string>
+    <string name="service_description">同时按下音量+和音量-随时呼出 Portal 控制台（启动器/结束应用/无线调试）</string>
+</resources>
