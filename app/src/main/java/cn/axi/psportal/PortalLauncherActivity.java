@@ -96,7 +96,19 @@ public final class PortalLauncherActivity extends Activity {
     private NsdManager.DiscoveryListener nsdListener;
     private boolean nsdDiscovering;
     private int discoveredTlsPort = -1;
+    private int adbPortRediscoverAttempts;
     private long lastBackPressAtMs;
+
+    private final Runnable rediscoverTlsPortRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            restartNsdDiscovery();
+            refreshRunningPackagesAsync(false);
+        }
+    };
 
     private final Runnable hideBannerRunnable = new Runnable() {
         @Override
@@ -135,6 +147,7 @@ public final class PortalLauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        adbPortRediscoverAttempts = 0;
         PortalSystemHelper.restoreBootState(this, "activity_resume");
         refreshAll(false);
         startNsdDiscovery();
@@ -146,6 +159,7 @@ public final class PortalLauncherActivity extends Activity {
     protected void onPause() {
         super.onPause();
         stopNsdDiscovery();
+        mainHandler.removeCallbacks(rediscoverTlsPortRunnable);
         mainHandler.removeCallbacks(periodicStatusRunnable);
     }
 
@@ -475,6 +489,13 @@ public final class PortalLauncherActivity extends Activity {
     }
 
     private void refreshAll(final boolean showFeedback) {
+        if (showFeedback) {
+            adbPortRediscoverAttempts = 0;
+            if (!localAdbAuthorized && PortalSystemHelper.isWifiAdbEnabled(this)) {
+                discoveredTlsPort = -1;
+                restartNsdDiscovery();
+            }
+        }
         allUserApps = PortalSystemHelper.loadUserApps(this);
         updateTopStatus();
         populateRunningRow();
@@ -490,8 +511,13 @@ public final class PortalLauncherActivity extends Activity {
             updateTopStatus();
             populateRunningRow();
             populateAppGrid();
+            if (PortalSystemHelper.isWifiAdbEnabled(this) && adbPortRediscoverAttempts < 3) {
+                adbPortRediscoverAttempts++;
+                mainHandler.removeCallbacks(rediscoverTlsPortRunnable);
+                mainHandler.postDelayed(rediscoverTlsPortRunnable, 1200L);
+            }
             if (showFeedback) {
-                showBanner("无线 ADB 未就绪，无法读取实时进程", true);
+                showBanner("无线 ADB 正在重新检测端口...", false);
             }
             return;
         }
@@ -507,11 +533,22 @@ public final class PortalLauncherActivity extends Activity {
                             return;
                         }
                         if (live != null) {
+                            adbPortRediscoverAttempts = 0;
+                            mainHandler.removeCallbacks(rediscoverTlsPortRunnable);
                             localAdbAuthorized = true;
                             runningPackages = live;
                         } else {
                             localAdbAuthorized = false;
                             runningPackages.clear();
+                            if (discoveredTlsPort == tlsPort) {
+                                discoveredTlsPort = -1;
+                            }
+                            if (PortalSystemHelper.isWifiAdbEnabled(PortalLauncherActivity.this)
+                                    && adbPortRediscoverAttempts < 3) {
+                                adbPortRediscoverAttempts++;
+                                mainHandler.removeCallbacks(rediscoverTlsPortRunnable);
+                                mainHandler.postDelayed(rediscoverTlsPortRunnable, 1200L);
+                            }
                         }
                         updateTopStatus();
                         populateRunningRow();
@@ -521,7 +558,7 @@ public final class PortalLauncherActivity extends Activity {
                             if (localAdbAuthorized) {
                                 showBanner("已刷新：当前有 " + runningCount + " 个第三方应用在后台运行", false);
                             } else {
-                                showBanner("本机无线 ADB 尚未授权或端口不可达", true);
+                                showBanner("端口已变动，正在自动重新检测无线 ADB...", false);
                             }
                         }
                     }
@@ -1245,8 +1282,8 @@ public final class PortalLauncherActivity extends Activity {
 
             @Override
             public void onServiceLost(NsdServiceInfo serviceInfo) {
+                discoveredTlsPort = -1;
                 if (!PortalSystemHelper.isWifiAdbEnabled(PortalLauncherActivity.this)) {
-                    discoveredTlsPort = -1;
                     localAdbAuthorized = false;
                     runningPackages.clear();
                     mainHandler.post(new Runnable() {
