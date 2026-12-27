@@ -105,8 +105,8 @@ final class LocalAdbClient {
         try {
             LocalAdbKeyStore ks = LocalAdbKeyStore.loadOrCreate(context);
             try (Socket socket = new Socket()) {
-                socket.connect(new InetSocketAddress("127.0.0.1", tcpPort), 1500);
-                socket.setSoTimeout(2000);
+                socket.connect(new InetSocketAddress("127.0.0.1", tcpPort), 2000);
+                socket.setSoTimeout(4500);
                 OutputStream out = socket.getOutputStream();
                 DataInputStream in = new DataInputStream(socket.getInputStream());
                 writePacket(out, A_CNXN, ADB_VERSION, ADB_MAXDATA, "host::\0".getBytes(StandardCharsets.UTF_8));
