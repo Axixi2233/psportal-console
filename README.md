@@ -1,18 +1,26 @@
 # PS Portal Console (`psportal-console`)
 
-专为 **PlayStation Portal**（Android 13 定制系统）打造的零依赖轻量级控制台、迷你启动器与本机进程管理工具（包名 `cn.axi.psportal`）。不替换系统默认桌面，不修改系统分区，全部配置持久化在 `/data`，重启后免电脑、免硬件触发器持续可用。
+专为 **PlayStation Portal**（Android 13 定制系统）打造的零依赖轻量级控制台、迷你启动器与本机进程管理工具（包名 `cn.axi.psportal`）。不替换系统默认桌面，不修改系统分区，全部权限与配置持久化保存在 `/data`。
+
+> **关于重启与待机的重要说明**
+> - **日常休眠 / 待机（短按电源键）**：全部功能（快捷键呼出、已装应用、无线 ADB、强杀后台）持续有效，无需电脑或硬件引导器。
+> - **彻底关机 / 冷重启**：由于 Sony 系统层在冷启动时会拦截所有非官方签名的 `/data/app` 进程，重启后仍需先走一遍引导解锁流程；解锁打开控制台后会自动恢复无障碍热键、息屏设置与无线 ADB。
+> - **国内 Wi-Fi 联网校验设置**：保存在系统配置中，重启后即便暂未重新引导也会持续生效。
 
 ---
 
 ## 核心功能
-1. **全局快捷键呼出**：在任意界面同时按下 **音量+ 与 音量-**（110ms 组合窗口，单按调音互不干扰）即可秒开 **Portal 控制台**；双击返回键切回 PS Portal 原生界面。
+
+1. **全局快捷键呼出**：在任意界面同时按下 **音量+ 与 音量-**（110ms 组合窗口，单按/长按调音互不干扰）即可呼出 **Portal 控制台**；双击返回键切回 PS Portal 原生界面。
 2. **迷你启动器**：4 列横屏圆角大卡片网格，显示应用名称与完整包名，原生适配 DualSense 十字键/摇杆与触屏；顶部实时显示 `/data` 剩余空间、电量、时间与无线 ADB 地址。
-3. **真实运行列表与停止/卸载应用**：通过本机回环无线 ADB-TLS（`127.0.0.1`）实时读取存活进程：
+3. **真实运行列表与停止/卸载应用**：内置纯 Java 回环无线 ADB-TLS 客户端（`127.0.0.1`），实时读取存活进程：
    - 上方「正在运行」栏支持点击「停止」/ 手柄 `□` 结束单个后台应用，或按 `△` 一键清理全部后台应用；
-   - 下方「全部应用」栏长按或按 `□` 弹出内嵌确认卸载弹窗（免疫系统 `AlertDialog` 兼容问题）。
-4. **原生无线 ADB 重启自启**：利用 Android 13 原生无线调试（`adb_wifi_enabled`）+ 持久化 `WRITE_SECURE_SETTINGS` 授权，每次重启连上 Wi-Fi 后自动开启无线 ADB 并在顶部显示 `IP:端口`。
-5. **一键修复 Wi-Fi 联网校验（Captive Portal）**：一键将默认联网检测节点切换为国内节点（`connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com`），解决 PS Portal 不挂代理无法通过 Wi-Fi 联网校验的问题；再次点击可随时恢复默认。
-6. **常用系统工具**：一键切换息屏时间（1 / 5 / 10 / 30 分钟）、一键息屏、一键返回 PS Portal 原生界面（进系统设置/Wi-Fi）。
+   - 下方「全部应用」栏长按或按 `□` 弹出窗口内嵌卸载确认框（规避 PS Portal 原生 `AlertDialog` 兼容问题）。
+4. **自愈恢复机制**：
+   - **无障碍热键自动重绑**：检测到系统配置中已启用 `PortalHotkeyService` 但底层处于未绑定状态（冷重启解锁后常见）时，自动仅对自身条目做一次热重载，全程保留 Sony 原生 `KeyDispatchService`；
+   - **无线 ADB 自动开启与端口重发现**：自动恢复 `adb_wifi_enabled=1`，当无线调试随机 TLS 端口变化或 `ECONNREFUSED` 时自动清除缓存并重启 mDNS 发现。
+5. **一键修复国内 Wi-Fi 联网校验（Captive Portal）**：一键切换为国内检测节点（`connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com`）并关闭 HTTPS 强校验（`captive_portal_use_https=0`），解决国内不挂代理无法通过 Wi-Fi 联网校验的问题，同时兼容 ESP32 热点检测；再次点击可随时恢复默认。
+6. **常用系统工具**：一键切换并持久化息屏时长（1 / 5 / 10 / 30 分钟）、一键息屏、一键返回 PS Portal 原生界面（进系统设置 / Wi-Fi）。
 
 ---
 
@@ -37,9 +45,11 @@ signing.keyPassword=your_key_password
 
 ---
 
-## 首次安装与一键初始化（仅需首次通过 ADB 执行一次）
+## 首次安装与一键初始化（手动 ADB 方式）
 
-以设备地址 `192.168.x.x:5555` 为例：
+> 如果你使用的是已集成 `portal-console.apk` 的定制版 ESP32-S3 引导固件，引导脚本会自动完成安装、授权和本机回环密钥写入，可跳过本节。
+
+以设备地址 `192.168.x.x:5555` 为例（PS Portal 精简了 Android 原生「设置」App，首次用新电脑 `adb connect <IP>:5555` 时在 Portal 屏幕上点选「一律允许 → 允许」即可）：
 
 ```powershell
 $DEV = "192.168.x.x:5555"
@@ -58,14 +68,17 @@ adb -s $DEV shell settings put global adb_wifi_enabled 1
 adb -s $DEV shell settings put secure enabled_accessibility_services "com.playstation.qlite.services.audioservicehost/com.playstation.qlite.services.keydispatch.KeyDispatchService:cn.axi.psportal/cn.axi.psportal.PortalHotkeyService"
 adb -s $DEV shell settings put secure accessibility_enabled 1
 
-# 4) 一次性永久授权本机专属 ADB 密钥（用于本机查看真实进程、停止与卸载应用）
-adb -s $DEV shell 'logcat -c; am start -n cn.axi.psportal/.PortalLauncherActivity --ez trigger_tcp_pair true; sleep 1.5; PUB=$(logcat -d -s PortalConsole:I | grep "PORTAL_ADB_PUBKEY=" | tail -n 1 | sed "s/.*PORTAL_ADB_PUBKEY=//"); if [ -n "$PUB" ]; then service call adb 1 i32 1 s16 "$PUB"; fi; sleep 1; am start -n cn.axi.psportal/.PortalLauncherActivity'
+# 4) 授权本机专属回环 ADB 密钥（用于本机查看真实进程、停止与卸载应用）
+adb -s $DEV shell 'logcat -c; am start -n cn.axi.psportal/.PortalLauncherActivity --ez trigger_tcp_pair true; sleep 2; PUB=$(logcat -d -s PortalConsole:I | grep "PORTAL_ADB_PUBKEY=" | tail -n 1 | sed "s/.*PORTAL_ADB_PUBKEY=//"); if [ -n "$PUB" ]; then service call adb 1 i32 1 s16 "$PUB"; fi; sleep 1; am start -n cn.axi.psportal/.PortalLauncherActivity'
 ```
+
+> **提示**：如果你使用的冷重启引导工具每次都会覆盖 `/data/misc/adb/adb_keys`，导致引导后控制台无线回环提示未授权，请在引导脚本中把 `logcat` 里的 `PORTAL_ADB_PUBKEY` 追加到 `/data/misc/adb/adb_keys`，或重新执行一次上方第 4 步。
 
 ### 首次使用建议
 1. 打开 **Portal 控制台**，确认顶部绿标显示 `无线ADB <IP>:<端口> • 已就绪`。
-2. 点击顶部 **`联网校验: 默认`** 切换为 **`联网校验: 国内`**（重连 Wi-Fi 或重启后生效）。
+2. 点击顶部 **`联网校验: 默认`** 切换为 **`联网校验: 国内`**（重连 Wi-Fi 后生效，重启持久保留）。
 3. 点击顶部 **`息屏: ...`** 调整到习惯的息屏时长（如 `5分钟`）。
+4. 日常尽量用**短按电源键休眠**代替关机。
 
 ---
 
