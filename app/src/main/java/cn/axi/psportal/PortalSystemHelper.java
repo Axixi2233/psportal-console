@@ -21,8 +21,11 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.BatteryManager;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.os.StatFs;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 
@@ -51,6 +54,12 @@ final class PortalSystemHelper {
     static final String STOCK_HOME_ACTIVITY = "com.playstation.qlite.qmaster.MainActivity";
     static final String SONY_KEY_DISPATCH_SERVICE =
             "com.playstation.qlite.services.audioservicehost/com.playstation.qlite.services.keydispatch.KeyDispatchService";
+    private static final long A11Y_REBIND_CHECK_DELAY_MS = 1200L;
+    private static final long A11Y_REBIND_TOGGLE_GAP_MS = 250L;
+    private static final long A11Y_REBIND_COOLDOWN_MS = 10_000L;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static long sLastA11yRebindMs;
+    private static Runnable sPendingRebindCheck;
 
     static final int[] TIMEOUT_OPTIONS_MS = {
             60_000,
@@ -146,38 +155,139 @@ final class PortalSystemHelper {
         if (!hasWriteSecureSettings(context)) {
             return false;
         }
-        String selfService = context.getPackageName() + "/" + PortalHotkeyService.class.getName();
+        final Context appCtx = context.getApplicationContext();
+        final String pkg = appCtx.getPackageName();
+        final String selfService = pkg + "/" + PortalHotkeyService.class.getName();
+        final String selfShortService = pkg + "/." + PortalHotkeyService.class.getSimpleName();
         String current = Settings.Secure.getString(
-                context.getContentResolver(),
+                appCtx.getContentResolver(),
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        String next;
-        if (current == null || current.trim().isEmpty()) {
-            next = SONY_KEY_DISPATCH_SERVICE + ":" + selfService;
-        } else if (current.contains(selfService)) {
-            next = current;
-        } else {
-            next = current + ":" + selfService;
-        }
-        try {
-            boolean changed = !next.equals(current);
-            if (changed) {
-                Settings.Secure.putString(
-                        context.getContentResolver(),
-                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                        next);
+
+        List<String> others = new ArrayList<>();
+        boolean hasSonyKeyDispatch = false;
+        boolean hasSelf = false;
+        if (current != null && !current.trim().isEmpty()) {
+            for (String token : current.split(":")) {
+                String entry = token.trim();
+                if (entry.isEmpty()) {
+                    continue;
+                }
+                if (entry.equals(selfService) || entry.equals(selfShortService)) {
+                    hasSelf = true;
+                    continue;
+                }
+                if (entry.equals(SONY_KEY_DISPATCH_SERVICE)) {
+                    hasSonyKeyDispatch = true;
+                }
+                if (!others.contains(entry)) {
+                    others.add(entry);
+                }
             }
-            if (Settings.Secure.getInt(context.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1) {
-                Settings.Secure.putInt(context.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+        }
+        if (!hasSonyKeyDispatch) {
+            others.add(0, SONY_KEY_DISPATCH_SERVICE);
+        }
+
+        final String withoutSelf = joinColon(others);
+        final String withSelf = withoutSelf.isEmpty() ? selfService : (withoutSelf + ":" + selfService);
+
+        try {
+            boolean changed = false;
+            if (!hasSelf || !withSelf.equals(current)) {
+                Settings.Secure.putString(
+                        appCtx.getContentResolver(),
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                        withSelf);
+                changed = true;
+            }
+            if (Settings.Secure.getInt(appCtx.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1) {
+                Settings.Secure.putInt(appCtx.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
                 changed = true;
             }
             if (changed) {
-                Log.i(TAG, "Restored enabled_accessibility_services -> " + next);
+                Log.i(TAG, "Restored enabled_accessibility_services -> " + withSelf);
+            }
+            if (!PortalHotkeyService.isServiceRunning()) {
+                scheduleAccessibilityRebindIfStillUnbound(appCtx, withoutSelf, withSelf);
             }
             return true;
         } catch (SecurityException e) {
             Log.w(TAG, "Failed to restore enabled_accessibility_services", e);
             return false;
         }
+    }
+
+    /**
+     * After a cold boot on PS Portal, AccessibilityManagerService tries to bind PortalHotkeyService
+     * before unlock, gets rejected by Sony's signature check ("process is bad"), and stops retrying
+     * even though enabled_accessibility_services still contains our component. If we are still not
+     * bound shortly after the app resumes, toggle ONLY our entry off and back on (keeping Sony's
+     * KeyDispatchService untouched) to force AccessibilityManagerService to re-bind.
+     */
+    private static void scheduleAccessibilityRebindIfStillUnbound(
+            final Context appCtx,
+            final String withoutSelf,
+            final String withSelf) {
+        long now = SystemClock.uptimeMillis();
+        if (now - sLastA11yRebindMs < A11Y_REBIND_COOLDOWN_MS) {
+            return;
+        }
+        if (sPendingRebindCheck != null) {
+            MAIN_HANDLER.removeCallbacks(sPendingRebindCheck);
+        }
+        sPendingRebindCheck = new Runnable() {
+            @Override
+            public void run() {
+                sPendingRebindCheck = null;
+                if (PortalHotkeyService.isServiceRunning() || !hasWriteSecureSettings(appCtx)) {
+                    return;
+                }
+                long triggerAt = SystemClock.uptimeMillis();
+                if (triggerAt - sLastA11yRebindMs < A11Y_REBIND_COOLDOWN_MS) {
+                    return;
+                }
+                sLastA11yRebindMs = triggerAt;
+                try {
+                    Log.i(TAG, "PortalHotkeyService listed but unbound; cycling entry to force re-bind");
+                    Settings.Secure.putString(
+                            appCtx.getContentResolver(),
+                            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                            withoutSelf);
+                    MAIN_HANDLER.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                Settings.Secure.putString(
+                                        appCtx.getContentResolver(),
+                                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                                        withSelf);
+                                Settings.Secure.putInt(
+                                        appCtx.getContentResolver(),
+                                        Settings.Secure.ACCESSIBILITY_ENABLED,
+                                        1);
+                                Log.i(TAG, "Re-enabled PortalHotkeyService after cycle -> " + withSelf);
+                            } catch (SecurityException e) {
+                                Log.w(TAG, "Failed to re-enable PortalHotkeyService after cycle", e);
+                            }
+                        }
+                    }, A11Y_REBIND_TOGGLE_GAP_MS);
+                } catch (SecurityException e) {
+                    Log.w(TAG, "Failed to cycle enabled_accessibility_services", e);
+                }
+            }
+        };
+        MAIN_HANDLER.postDelayed(sPendingRebindCheck, A11Y_REBIND_CHECK_DELAY_MS);
+    }
+
+    private static String joinColon(List<String> items) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) {
+                sb.append(':');
+            }
+            sb.append(items.get(i));
+        }
+        return sb.toString();
     }
 
     static void restoreBootState(Context context, String reason) {
