@@ -24,6 +24,15 @@
 
 ---
 
+## 成品下载（引导固件 + Portal 控制台 + 适配版串流端）
+
+包含 **ESP32-S3 引导固件（已内置 Portal 控制台）**、**PS Portal 适配版月光（PC 串流）** 以及 **遥光（PS 串流）**：
+
+- **夸克网盘**：https://pan.quark.cn/s/98175eaa323b
+- **百度网盘**：https://pan.baidu.com/s/1HD2SSlBt2tfgmnWGoEsKOA?pwd=axix （提取码：`axix`）
+
+---
+
 ## 构建与自定义签名
 
 ### 1. 直接编译
