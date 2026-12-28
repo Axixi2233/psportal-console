@@ -2,6 +2,7 @@ package cn.axi.psportal;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Typeface;
@@ -32,6 +33,8 @@ import android.widget.TextView;
 import java.net.InetAddress;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
@@ -51,19 +54,20 @@ public final class PortalLauncherActivity extends Activity {
     private static final long DOUBLE_BACK_MS = 2000L;
     private static final long STATUS_CLOCK_INTERVAL_MS = 15_000L;
 
-    private static final int COLOR_BG = Color.parseColor("#0B101B");
-    private static final int COLOR_PANEL = Color.parseColor("#141C2B");
-    private static final int COLOR_CARD = Color.parseColor("#1A2438");
-    private static final int COLOR_CARD_FOCUSED = Color.parseColor("#243656");
-    private static final int COLOR_BORDER = Color.parseColor("#26344D");
-    private static final int COLOR_BORDER_FOCUSED = Color.parseColor("#60A5FA");
-    private static final int COLOR_TEXT_PRIMARY = Color.parseColor("#F1F5F9");
-    private static final int COLOR_TEXT_SECONDARY = Color.parseColor("#94A3B8");
-    private static final int COLOR_ACCENT_GREEN = Color.parseColor("#22C55E");
-    private static final int COLOR_ACCENT_RED = Color.parseColor("#EF4444");
-    private static final int COLOR_ACCENT_RED_BG = Color.parseColor("#3B1B24");
-    private static final int COLOR_ACCENT_RED_BG_FOCUSED = Color.parseColor("#7F1D1D");
-    private static final int COLOR_ACCENT_BLUE_BG = Color.parseColor("#1D3557");
+    private static final int COLOR_BG = Color.parseColor("#101114");
+    private static final int COLOR_PANEL = Color.parseColor("#11FFFFFF");
+    private static final int COLOR_CARD = Color.parseColor("#13FFFFFF");
+    private static final int COLOR_CARD_FOCUSED = Color.parseColor("#26FFFFFF");
+    private static final int COLOR_BORDER = Color.parseColor("#22FFFFFF");
+    private static final int COLOR_BORDER_FOCUSED = Color.parseColor("#FFFFFF");
+    private static final int COLOR_TEXT_PRIMARY = Color.parseColor("#F5F6F8");
+    private static final int COLOR_TEXT_SECONDARY = Color.parseColor("#9297A3");
+    private static final int COLOR_TEXT_TERTIARY = Color.parseColor("#6B707D");
+    private static final int COLOR_ACCENT_GREEN = Color.parseColor("#34D399");
+    private static final int COLOR_ACCENT_RED = Color.parseColor("#F87171");
+    private static final int COLOR_ACCENT_RED_BG = Color.parseColor("#20EF4444");
+    private static final int COLOR_ACCENT_RED_BG_FOCUSED = Color.parseColor("#52EF4444");
+    private static final int COLOR_ACCENT_BLUE_BG = Color.parseColor("#1EFFFFFF");
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService adbExecutor = Executors.newSingleThreadExecutor();
@@ -77,11 +81,13 @@ public final class PortalLauncherActivity extends Activity {
     private PortalSystemHelper.AppEntry pendingUninstallApp;
 
     private TextView adbStatusView;
-    private TextView batteryClockView;
-    private TextView wifiAdbBtn;
-    private TextView timeoutBtn;
-    private TextView captiveBtn;
+    private TextView storageStatusView;
+    private PortalQuickMenuOverlay.WifiIconView headerWifiIcon;
+    private TextView headerBatteryText;
+    private PortalQuickMenuOverlay.BatteryIconView headerBatteryIcon;
+    private TextView headerClockView;
     private TextView runningSectionTitle;
+    private TextView sortAppsLabel;
     private LinearLayout recentRow;
     private LinearLayout appGridContainer;
     private TextView bannerView;
@@ -91,6 +97,12 @@ public final class PortalLauncherActivity extends Activity {
     private TextView uninstallSubView;
     private TextView uninstallCancelBtn;
     private TextView uninstallConfirmBtn;
+    private FrameLayout installOverlay;
+    private ImageView installQrView;
+    private TextView installUrlView;
+    private TextView installStatusView;
+    private TextView installCloseBtn;
+    private PortalApkWebServer apkWebServer;
 
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener nsdListener;
@@ -98,6 +110,9 @@ public final class PortalLauncherActivity extends Activity {
     private int discoveredTlsPort = -1;
     private int adbPortRediscoverAttempts;
     private long lastBackPressAtMs;
+    private float edgeDownX;
+    private float edgeDownY;
+    private boolean edgeSwipeCandidate;
 
     private final Runnable rediscoverTlsPortRunnable = new Runnable() {
         @Override
@@ -148,11 +163,31 @@ public final class PortalLauncherActivity extends Activity {
     protected void onResume() {
         super.onResume();
         adbPortRediscoverAttempts = 0;
+        PortalHotkeyService.notifyForegroundPackage(getPackageName());
         PortalSystemHelper.restoreBootState(this, "activity_resume");
         refreshAll(false);
         startNsdDiscovery();
         mainHandler.removeCallbacks(periodicStatusRunnable);
         mainHandler.postDelayed(periodicStatusRunnable, STATUS_CLOCK_INTERVAL_MS);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            updateTopStatus();
+            if (PortalSystemHelper.isWifiAdbEnabled(this)) {
+                if (!nsdDiscovering) {
+                    startNsdDiscovery();
+                }
+                refreshRunningPackagesAsync(false);
+            } else if (localAdbAuthorized) {
+                localAdbAuthorized = false;
+                runningPackages.clear();
+                populateRunningRow();
+                populateAppGrid();
+            }
+        }
     }
 
     @Override
@@ -165,6 +200,7 @@ public final class PortalLauncherActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        stopApkWebServer();
         stopNsdDiscovery();
         mainHandler.removeCallbacksAndMessages(null);
         adbExecutor.shutdownNow();
@@ -172,9 +208,47 @@ public final class PortalLauncherActivity extends Activity {
     }
 
     @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        if (ev != null && !isUninstallModalVisible() && !isInstallModalVisible()) {
+            int action = ev.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                int screenW = getResources().getDisplayMetrics().widthPixels;
+                float x = ev.getRawX();
+                float y = ev.getRawY();
+                edgeSwipeCandidate = (x >= screenW - dp(72)) && (y <= dp(200));
+                edgeDownX = x;
+                edgeDownY = y;
+            } else if (action == android.view.MotionEvent.ACTION_MOVE && edgeSwipeCandidate) {
+                float dx = edgeDownX - ev.getRawX();
+                float dy = Math.abs(ev.getRawY() - edgeDownY);
+                if (dx >= dp(40) && dx > dy * 1.3f) {
+                    edgeSwipeCandidate = false;
+                    PortalHotkeyService.openQuickMenu();
+                    return true;
+                }
+            } else if (action == android.view.MotionEvent.ACTION_UP
+                    || action == android.view.MotionEvent.ACTION_CANCEL) {
+                edgeSwipeCandidate = false;
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
+            if (isInstallModalVisible()) {
+                if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
+                    hideInstallModal();
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN
+                        || code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
             if (isUninstallModalVisible()) {
                 if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
                     hideUninstallModal();
@@ -234,7 +308,7 @@ public final class PortalLauncherActivity extends Activity {
 
     private View buildRootView() {
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(COLOR_BG);
+        root.setBackground(LiquidGlassDrawable.ambientBackdrop());
 
         LinearLayout mainColumn = new LinearLayout(this);
         mainColumn.setOrientation(LinearLayout.VERTICAL);
@@ -265,109 +339,98 @@ public final class PortalLauncherActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         header.addView(title);
 
+        String versionName = "";
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && pi.versionName != null && !pi.versionName.trim().isEmpty()) {
+                versionName = "v" + pi.versionName.trim();
+            }
+        } catch (Exception ignored) {
+        }
+        if (!versionName.isEmpty()) {
+            TextView versionView = new TextView(this);
+            versionView.setText(versionName);
+            versionView.setTextColor(COLOR_TEXT_SECONDARY);
+            versionView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            LinearLayout.LayoutParams verLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            verLp.leftMargin = dp(7);
+            verLp.topMargin = dp(5);
+            header.addView(versionView, verLp);
+        }
+
         adbStatusView = new TextView(this);
         adbStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         adbStatusView.setPadding(dp(12), dp(5), dp(12), dp(5));
         LinearLayout.LayoutParams adbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        adbLp.leftMargin = dp(16);
+        adbLp.leftMargin = dp(14);
         header.addView(adbStatusView, adbLp);
 
         View spacer = new View(this);
         header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        batteryClockView = new TextView(this);
-        batteryClockView.setTextColor(COLOR_TEXT_PRIMARY);
-        batteryClockView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        batteryClockView.setTypeface(Typeface.DEFAULT_BOLD);
-        header.addView(batteryClockView);
+        storageStatusView = new TextView(this);
+        storageStatusView.setTextColor(COLOR_TEXT_SECONDARY);
+        storageStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        LinearLayout.LayoutParams storageLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        storageLp.rightMargin = dp(12);
+        header.addView(storageStatusView, storageLp);
+
+        // Frosted Liquid Glass status capsule: Wi-Fi icon + Battery % & icon + Clock
+        LinearLayout statusCapsule = new LinearLayout(this);
+        statusCapsule.setOrientation(LinearLayout.HORIZONTAL);
+        statusCapsule.setGravity(Gravity.CENTER_VERTICAL);
+        statusCapsule.setPadding(dp(14), dp(7), dp(14), dp(7));
+        statusCapsule.setBackground(LiquidGlassDrawable.floatingPill(Color.parseColor("#16FFFFFF"), dp(18)));
+
+        headerWifiIcon = new PortalQuickMenuOverlay.WifiIconView(this);
+        LinearLayout.LayoutParams wifiLp = new LinearLayout.LayoutParams(dp(18), dp(14));
+        wifiLp.rightMargin = dp(12);
+        statusCapsule.addView(headerWifiIcon, wifiLp);
+
+        headerBatteryText = new TextView(this);
+        headerBatteryText.setTextColor(COLOR_TEXT_PRIMARY);
+        headerBatteryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        headerBatteryText.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams batTextLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        batTextLp.rightMargin = dp(6);
+        statusCapsule.addView(headerBatteryText, batTextLp);
+
+        headerBatteryIcon = new PortalQuickMenuOverlay.BatteryIconView(this);
+        LinearLayout.LayoutParams batIconLp = new LinearLayout.LayoutParams(dp(24), dp(12));
+        batIconLp.rightMargin = dp(14);
+        statusCapsule.addView(headerBatteryIcon, batIconLp);
+
+        headerClockView = new TextView(this);
+        headerClockView.setTextColor(COLOR_TEXT_PRIMARY);
+        headerClockView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        headerClockView.setTypeface(Typeface.DEFAULT_BOLD);
+        statusCapsule.addView(headerClockView);
+
+        header.addView(statusCapsule, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout quickMenuBtn = createHeaderIconButton(
+                PortalQuickMenuOverlay.PsIconView.ICON_SLIDERS,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!PortalHotkeyService.openQuickMenu()) {
+                            showBanner("无障碍服务未连接，无法打开快捷侧边栏", true);
+                        }
+                    }
+                });
+        LinearLayout.LayoutParams qmLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        qmLp.leftMargin = dp(10);
+        header.addView(quickMenuBtn, qmLp);
 
         mainColumn.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 2. Quick Actions Toolbar
-        HorizontalScrollView toolbarScroll = new HorizontalScrollView(this);
-        toolbarScroll.setHorizontalScrollBarEnabled(false);
-        toolbarScroll.setFocusable(false);
-        toolbarScroll.setDefaultFocusHighlightEnabled(false);
-        LinearLayout toolbar = new LinearLayout(this);
-        toolbar.setOrientation(LinearLayout.HORIZONTAL);
-        toolbar.setGravity(Gravity.CENTER_VERTICAL);
-
-        wifiAdbBtn = createActionPill("无线ADB: --", COLOR_CARD, COLOR_CARD_FOCUSED);
-        wifiAdbBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                toggleWifiAdb();
-            }
-        });
-        toolbar.addView(wifiAdbBtn, pillMargins());
-
-        timeoutBtn = createActionPill("息屏: --", COLOR_CARD, COLOR_CARD_FOCUSED);
-        timeoutBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                cycleScreenTimeout();
-            }
-        });
-        toolbar.addView(timeoutBtn, pillMargins());
-
-        captiveBtn = createActionPill("联网校验: --", COLOR_CARD, COLOR_CARD_FOCUSED);
-        captiveBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                toggleCaptivePortal();
-            }
-        });
-        toolbar.addView(captiveBtn, pillMargins());
-
-        TextView clearAllBtn = createActionPill("清理全部后台", COLOR_ACCENT_RED_BG, COLOR_ACCENT_RED_BG_FOCUSED);
-        clearAllBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                stopAllApps();
-            }
-        });
-        toolbar.addView(clearAllBtn, pillMargins());
-
-        TextView stockHomeBtn = createActionPill("PS Portal 原生界面", COLOR_ACCENT_BLUE_BG, COLOR_CARD_FOCUSED);
-        stockHomeBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (!PortalSystemHelper.launchStockHome(PortalLauncherActivity.this)) {
-                    showBanner("无法打开 PS Portal 原生界面", true);
-                }
-            }
-        });
-        toolbar.addView(stockHomeBtn, pillMargins());
-
-        TextView lockBtn = createActionPill("立即息屏", COLOR_CARD, COLOR_CARD_FOCUSED);
-        lockBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (!PortalHotkeyService.lockScreen()) {
-                    showBanner("无障碍服务未连接，无法息屏", true);
-                }
-            }
-        });
-        toolbar.addView(lockBtn, pillMargins());
-
-        TextView refreshBtn = createActionPill("刷新列表", COLOR_CARD, COLOR_CARD_FOCUSED);
-        refreshBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                refreshAll(true);
-            }
-        });
-        toolbar.addView(refreshBtn, pillMargins());
-
-        toolbarScroll.addView(toolbar);
-        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tbLp.bottomMargin = dp(14);
-        mainColumn.addView(toolbarScroll, tbLp);
-
-        // 3. Scrollable Main Content (Live Running Tasks + All Apps Grid)
+        // 2. Scrollable Main Content (Live Running Tasks + All Apps Grid)
         ScrollView bodyScroll = new ScrollView(this);
         bodyScroll.setVerticalScrollBarEnabled(false);
         bodyScroll.setFocusable(false);
@@ -376,9 +439,68 @@ public final class PortalLauncherActivity extends Activity {
         LinearLayout bodyContent = new LinearLayout(this);
         bodyContent.setOrientation(LinearLayout.VERTICAL);
 
-        // 3a. Live Running section
+        // 2a. Live Running section header with right-aligned Refresh + "清理全部后台"
+        LinearLayout runningHeader = new LinearLayout(this);
+        runningHeader.setOrientation(LinearLayout.HORIZONTAL);
+        runningHeader.setGravity(Gravity.CENTER_VERTICAL);
+        runningHeader.setPadding(0, dp(2), 0, dp(6));
+
         runningSectionTitle = createSectionTitle("正在运行");
-        bodyContent.addView(runningSectionTitle);
+        runningSectionTitle.setPadding(dp(2), 0, 0, 0);
+        runningHeader.addView(runningSectionTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        FrameLayout refreshIconBtn = createSectionIconButton(
+                PortalQuickMenuOverlay.PsIconView.ICON_REFRESH,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        refreshAll(true);
+                    }
+                });
+        LinearLayout.LayoutParams refreshLp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        refreshLp.rightMargin = dp(8);
+        runningHeader.addView(refreshIconBtn, refreshLp);
+
+        LinearLayout clearAllBtn = new LinearLayout(this);
+        clearAllBtn.setOrientation(LinearLayout.HORIZONTAL);
+        clearAllBtn.setGravity(Gravity.CENTER_VERTICAL);
+        clearAllBtn.setPadding(dp(12), dp(6), dp(14), dp(6));
+        clearAllBtn.setFocusable(true);
+        clearAllBtn.setClickable(true);
+        clearAllBtn.setDefaultFocusHighlightEnabled(false);
+        clearAllBtn.setBackground(LiquidGlassDrawable.subtleCard(COLOR_ACCENT_RED_BG, dp(16)));
+        clearAllBtn.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(hasFocus
+                        ? makeGlassRect(COLOR_ACCENT_RED_BG_FOCUSED, COLOR_ACCENT_RED, dp(16), true)
+                        : LiquidGlassDrawable.subtleCard(COLOR_ACCENT_RED_BG, dp(16)));
+            }
+        });
+        clearAllBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                stopAllApps();
+            }
+        });
+        PortalQuickMenuOverlay.PsIconView trashIcon = new PortalQuickMenuOverlay.PsIconView(
+                this, PortalQuickMenuOverlay.PsIconView.ICON_TRASH);
+        LinearLayout.LayoutParams trashLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+        trashLp.rightMargin = dp(6);
+        clearAllBtn.addView(trashIcon, trashLp);
+
+        TextView clearAllLabel = new TextView(this);
+        clearAllLabel.setText("清理全部后台");
+        clearAllLabel.setTextColor(COLOR_TEXT_PRIMARY);
+        clearAllLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        clearAllLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        clearAllBtn.addView(clearAllLabel);
+
+        runningHeader.addView(clearAllBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bodyContent.addView(runningHeader, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         HorizontalScrollView recentScroll = new HorizontalScrollView(this);
         recentScroll.setHorizontalScrollBarEnabled(false);
@@ -390,13 +512,100 @@ public final class PortalLauncherActivity extends Activity {
         recentScroll.addView(recentRow);
         bodyContent.addView(recentScroll);
 
-        // 3b. All User Apps section
+        // 3b. All User Apps section with right-aligned Sort switcher pill
+        LinearLayout appsHeader = new LinearLayout(this);
+        appsHeader.setOrientation(LinearLayout.HORIZONTAL);
+        appsHeader.setGravity(Gravity.CENTER_VERTICAL);
+        appsHeader.setPadding(0, dp(2), 0, dp(4));
+
         TextView appsTitle = createSectionTitle("全部应用");
-        bodyContent.addView(appsTitle);
+        appsTitle.setPadding(dp(2), 0, 0, 0);
+        appsHeader.addView(appsTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout sortBtn = new LinearLayout(this);
+        sortBtn.setOrientation(LinearLayout.HORIZONTAL);
+        sortBtn.setGravity(Gravity.CENTER_VERTICAL);
+        sortBtn.setPadding(dp(12), dp(6), dp(14), dp(6));
+        sortBtn.setFocusable(true);
+        sortBtn.setClickable(true);
+        sortBtn.setDefaultFocusHighlightEnabled(false);
+        sortBtn.setBackground(LiquidGlassDrawable.subtleCard(COLOR_CARD, dp(16)));
+        sortBtn.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(hasFocus
+                        ? makeGlassRect(COLOR_CARD_FOCUSED, dp(16), true)
+                        : LiquidGlassDrawable.subtleCard(COLOR_CARD, dp(16)));
+            }
+        });
+        sortBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                cycleAppSortMode();
+            }
+        });
+        PortalQuickMenuOverlay.PsIconView sortIcon = new PortalQuickMenuOverlay.PsIconView(
+                this, PortalQuickMenuOverlay.PsIconView.ICON_SORT);
+        LinearLayout.LayoutParams sortIconLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+        sortIconLp.rightMargin = dp(6);
+        sortBtn.addView(sortIcon, sortIconLp);
+
+        sortAppsLabel = new TextView(this);
+        sortAppsLabel.setText(PortalPrefs.getAppSortLabel(PortalPrefs.getAppSortMode(this)));
+        sortAppsLabel.setTextColor(COLOR_TEXT_PRIMARY);
+        sortAppsLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        sortAppsLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        sortBtn.addView(sortAppsLabel);
+
+        LinearLayout.LayoutParams sortBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sortBtnLp.rightMargin = dp(8);
+        appsHeader.addView(sortBtn, sortBtnLp);
+
+        LinearLayout installBtn = new LinearLayout(this);
+        installBtn.setOrientation(LinearLayout.HORIZONTAL);
+        installBtn.setGravity(Gravity.CENTER_VERTICAL);
+        installBtn.setPadding(dp(12), dp(6), dp(14), dp(6));
+        installBtn.setFocusable(true);
+        installBtn.setClickable(true);
+        installBtn.setDefaultFocusHighlightEnabled(false);
+        installBtn.setBackground(LiquidGlassDrawable.subtleCard(COLOR_CARD, dp(16)));
+        installBtn.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(hasFocus
+                        ? makeGlassRect(COLOR_CARD_FOCUSED, dp(16), true)
+                        : LiquidGlassDrawable.subtleCard(COLOR_CARD, dp(16)));
+            }
+        });
+        installBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showInstallModal();
+            }
+        });
+        PortalQuickMenuOverlay.PsIconView plusIcon = new PortalQuickMenuOverlay.PsIconView(
+                this, PortalQuickMenuOverlay.PsIconView.ICON_PLUS);
+        LinearLayout.LayoutParams plusIconLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+        plusIconLp.rightMargin = dp(5);
+        installBtn.addView(plusIcon, plusIconLp);
+
+        TextView installLabel = new TextView(this);
+        installLabel.setText("安装应用");
+        installLabel.setTextColor(COLOR_TEXT_PRIMARY);
+        installLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        installLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        installBtn.addView(installLabel);
+
+        appsHeader.addView(installBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bodyContent.addView(appsHeader, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         appGridContainer = new LinearLayout(this);
         appGridContainer.setOrientation(LinearLayout.VERTICAL);
-        appGridContainer.setPadding(0, dp(8), 0, dp(20));
+        appGridContainer.setPadding(0, dp(6), 0, dp(20));
         bodyContent.addView(appGridContainer);
 
         bodyScroll.addView(bodyContent);
@@ -405,7 +614,7 @@ public final class PortalLauncherActivity extends Activity {
 
         // 4. Bottom Controller Hint Bar
         TextView hints = new TextView(this);
-        hints.setText("十字键/摇杆 移动   •   ✕ 打开   •   长按或 □ 卸载应用   •   △ 清理全部后台   •   音量+ + 音量- 随时呼出");
+        hints.setText("十字键/摇杆 移动   •   ✕ 打开   •   长按或 □ 卸载   •   △ 清后台   •   右上角左滑快捷侧边栏   •   音量+ + 音量- 呼出");
         hints.setTextColor(COLOR_TEXT_SECONDARY);
         hints.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hints.setGravity(Gravity.CENTER);
@@ -419,6 +628,11 @@ public final class PortalLauncherActivity extends Activity {
         // 5. Embedded Uninstall Confirmation Modal (in-window overlay, immune to PS Portal Dialog issues)
         uninstallOverlay = buildUninstallOverlay();
         root.addView(uninstallOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 5b. Embedded LAN QR APK Installer Modal
+        installOverlay = buildInstallOverlay();
+        root.addView(installOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // 6. Inline Feedback Banner
@@ -448,6 +662,41 @@ public final class PortalLauncherActivity extends Activity {
         return tv;
     }
 
+    private FrameLayout createHeaderIconButton(int iconType, View.OnClickListener onClick) {
+        return createSquareIconButton(iconType, dp(20), dp(18), true, onClick);
+    }
+
+    private FrameLayout createSectionIconButton(int iconType, View.OnClickListener onClick) {
+        return createSquareIconButton(iconType, dp(16), dp(16), false, onClick);
+    }
+
+    private FrameLayout createSquareIconButton(
+            int iconType, int iconSizePx, final int radiusPx, final boolean floating, View.OnClickListener onClick) {
+        FrameLayout btn = new FrameLayout(this);
+        btn.setFocusable(true);
+        btn.setClickable(true);
+        btn.setDefaultFocusHighlightEnabled(false);
+        btn.setBackground(floating
+                ? LiquidGlassDrawable.floatingPill(Color.parseColor("#16FFFFFF"), radiusPx)
+                : LiquidGlassDrawable.subtleCard(COLOR_CARD, radiusPx));
+        btn.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (hasFocus) {
+                    v.setBackground(makeGlassRect(COLOR_CARD_FOCUSED, radiusPx, true));
+                } else {
+                    v.setBackground(floating
+                            ? LiquidGlassDrawable.floatingPill(Color.parseColor("#16FFFFFF"), radiusPx)
+                            : LiquidGlassDrawable.subtleCard(COLOR_CARD, radiusPx));
+                }
+            }
+        });
+        btn.setOnClickListener(onClick);
+        PortalQuickMenuOverlay.PsIconView icon = new PortalQuickMenuOverlay.PsIconView(this, iconType);
+        btn.addView(icon, new FrameLayout.LayoutParams(iconSizePx, iconSizePx, Gravity.CENTER));
+        return btn;
+    }
+
     private LinearLayout.LayoutParams pillMargins() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -466,16 +715,14 @@ public final class PortalLauncherActivity extends Activity {
         btn.setFocusableInTouchMode(false);
         btn.setDefaultFocusHighlightEnabled(false);
         btn.setClickable(true);
-        btn.setBackground(makeRoundedRect(normalColor, COLOR_BORDER, dp(1), dp(18)));
+        btn.setBackground(LiquidGlassDrawable.quietTile(normalColor, dp(18)));
         btn.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             @Override
             public void onFocusChange(View v, boolean hasFocus) {
                 focusedApp = null;
-                v.setBackground(makeRoundedRect(
-                        hasFocus ? focusedColor : normalColor,
-                        hasFocus ? COLOR_BORDER_FOCUSED : COLOR_BORDER,
-                        dp(hasFocus ? 2 : 1),
-                        dp(18)));
+                v.setBackground(hasFocus
+                        ? makeGlassRect(focusedColor, dp(18), true)
+                        : LiquidGlassDrawable.quietTile(normalColor, dp(18)));
             }
         });
         return btn;
@@ -497,10 +744,26 @@ public final class PortalLauncherActivity extends Activity {
             }
         }
         allUserApps = PortalSystemHelper.loadUserApps(this);
+        updateSortButtonLabel();
         updateTopStatus();
         populateRunningRow();
         populateAppGrid();
         refreshRunningPackagesAsync(showFeedback);
+    }
+
+    private void updateSortButtonLabel() {
+        if (sortAppsLabel != null) {
+            sortAppsLabel.setText(PortalPrefs.getAppSortLabel(PortalPrefs.getAppSortMode(this)));
+        }
+    }
+
+    private void cycleAppSortMode() {
+        int next = PortalPrefs.nextAppSortMode(PortalPrefs.getAppSortMode(this));
+        PortalPrefs.setAppSortMode(this, next);
+        PortalSystemHelper.sortUserApps(allUserApps, next);
+        updateSortButtonLabel();
+        populateAppGrid();
+        showBanner("全部应用已按「" + PortalPrefs.getAppSortLabel(next) + "」排序", false);
     }
 
     private void refreshRunningPackagesAsync(final boolean showFeedback) {
@@ -589,16 +852,16 @@ public final class PortalLauncherActivity extends Activity {
         if (wifiAdb && effectiveTlsPort > 0 && ip != null) {
             statusText = "无线ADB  " + ip + ":" + effectiveTlsPort
                     + (localAdbAuthorized ? "  •  已就绪" : "");
-            badgeBg = Color.parseColor("#123524");
+            badgeBg = Color.parseColor("#1834D399");
             badgeText = COLOR_ACCENT_GREEN;
         } else if (effectiveTcpPort > 0 && ip != null) {
             statusText = "ADB  " + ip + ":" + effectiveTcpPort;
-            badgeBg = Color.parseColor("#123524");
+            badgeBg = Color.parseColor("#1834D399");
             badgeText = COLOR_ACCENT_GREEN;
         } else if (wifiAdb && ip != null) {
             statusText = "无线ADB已开  " + ip + " (等待端口)";
-            badgeBg = Color.parseColor("#1E3A5F");
-            badgeText = COLOR_BORDER_FOCUSED;
+            badgeBg = Color.parseColor("#1AFFFFFF");
+            badgeText = COLOR_TEXT_PRIMARY;
         } else if (ip != null) {
             statusText = "Wi-Fi  " + ip + "  •  无线ADB未开";
             badgeBg = COLOR_PANEL;
@@ -611,23 +874,30 @@ public final class PortalLauncherActivity extends Activity {
 
         adbStatusView.setText(statusText);
         adbStatusView.setTextColor(badgeText);
-        adbStatusView.setBackground(makeRoundedRect(badgeBg, COLOR_BORDER, dp(1), dp(12)));
-
-        wifiAdbBtn.setText(wifiAdb ? "无线ADB: 开" : "无线ADB: 关");
-
-        int timeoutMs = PortalSystemHelper.getScreenOffTimeoutMs(this);
-        timeoutBtn.setText("息屏: " + PortalSystemHelper.formatTimeout(timeoutMs));
-
-        boolean domesticCaptive = PortalSystemHelper.isDomesticCaptivePortal(this);
-        captiveBtn.setText(domesticCaptive ? "联网校验: 国内" : "联网校验: 默认");
+        adbStatusView.setBackground(LiquidGlassDrawable.floatingPill(badgeBg, dp(14)));
 
         String storage = PortalSystemHelper.getStorageText();
-        String battery = PortalSystemHelper.getBatteryText(this);
-        String clock = clockFormat.format(new Date());
-        if (!storage.isEmpty()) {
-            batteryClockView.setText(storage + "   •   " + battery + "   " + clock);
-        } else {
-            batteryClockView.setText(battery + "   " + clock);
+        if (storageStatusView != null) {
+            if (!storage.isEmpty()) {
+                storageStatusView.setText(storage);
+                storageStatusView.setVisibility(View.VISIBLE);
+            } else {
+                storageStatusView.setVisibility(View.GONE);
+            }
+        }
+        if (headerWifiIcon != null) {
+            headerWifiIcon.setConnected(PortalSystemHelper.isWifiConnected(this));
+        }
+        int batteryPct = PortalSystemHelper.getBatteryPercent(this);
+        boolean charging = PortalSystemHelper.isBatteryCharging(this);
+        if (headerBatteryText != null) {
+            headerBatteryText.setText(batteryPct >= 0 ? (batteryPct + "%") : "--%");
+        }
+        if (headerBatteryIcon != null) {
+            headerBatteryIcon.setBattery(batteryPct, charging);
+        }
+        if (headerClockView != null) {
+            headerClockView.setText(clockFormat.format(new Date()));
         }
     }
 
@@ -641,6 +911,15 @@ public final class PortalLauncherActivity extends Activity {
                     runningUserApps.add(entry);
                 }
             }
+            Collections.sort(runningUserApps, new Comparator<PortalSystemHelper.AppEntry>() {
+                @Override
+                public int compare(PortalSystemHelper.AppEntry a, PortalSystemHelper.AppEntry b) {
+                    if (a.lastTimeUsed != b.lastTimeUsed) {
+                        return Long.compare(b.lastTimeUsed, a.lastTimeUsed);
+                    }
+                    return a.label.compareToIgnoreCase(b.label);
+                }
+            });
             runningSectionTitle.setText("正在运行（" + runningUserApps.size() + " 个）");
         } else {
             runningSectionTitle.setText("正在运行（等待本机无线 ADB 就绪...）");
@@ -652,7 +931,7 @@ public final class PortalLauncherActivity extends Activity {
             emptyPill.setTextColor(COLOR_TEXT_SECONDARY);
             emptyPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             emptyPill.setPadding(dp(16), dp(12), dp(16), dp(12));
-            emptyPill.setBackground(makeRoundedRect(COLOR_PANEL, COLOR_BORDER, dp(1), dp(12)));
+            emptyPill.setBackground(LiquidGlassDrawable.subtleCard(COLOR_PANEL, dp(14)));
             recentRow.addView(emptyPill);
             return;
         }
@@ -662,7 +941,7 @@ public final class PortalLauncherActivity extends Activity {
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
             card.setPadding(dp(10), dp(8), dp(12), dp(8));
-            card.setBackground(makeRoundedRect(COLOR_PANEL, COLOR_BORDER, dp(1), dp(14)));
+            card.setBackground(LiquidGlassDrawable.subtleCard(COLOR_PANEL, dp(16)));
 
             LinearLayout launchArea = new LinearLayout(this);
             launchArea.setOrientation(LinearLayout.HORIZONTAL);
@@ -671,7 +950,7 @@ public final class PortalLauncherActivity extends Activity {
             launchArea.setDefaultFocusHighlightEnabled(false);
             launchArea.setClickable(true);
             launchArea.setPadding(dp(8), dp(6), dp(10), dp(6));
-            launchArea.setBackground(makeRoundedRect(Color.TRANSPARENT, Color.TRANSPARENT, 0, dp(10)));
+            launchArea.setBackground(null);
             launchArea.setOnFocusChangeListener(new View.OnFocusChangeListener() {
                 @Override
                 public void onFocusChange(View v, boolean hasFocus) {
@@ -679,11 +958,9 @@ public final class PortalLauncherActivity extends Activity {
                         focusedApp = entry;
                         focusedInRunningRow = true;
                     }
-                    v.setBackground(makeRoundedRect(
-                            hasFocus ? COLOR_CARD_FOCUSED : Color.TRANSPARENT,
-                            hasFocus ? COLOR_BORDER_FOCUSED : Color.TRANSPARENT,
-                            dp(hasFocus ? 2 : 0),
-                            dp(10)));
+                    v.setBackground(hasFocus
+                            ? makeGlassRect(COLOR_CARD_FOCUSED, dp(12), true)
+                            : null);
                 }
             });
             launchArea.setOnClickListener(new View.OnClickListener() {
@@ -807,7 +1084,7 @@ public final class PortalLauncherActivity extends Activity {
         card.setFocusable(true);
         card.setDefaultFocusHighlightEnabled(false);
         card.setClickable(true);
-        card.setBackground(makeRoundedRect(COLOR_CARD, COLOR_BORDER, dp(1), dp(16)));
+        card.setBackground(LiquidGlassDrawable.subtleCard(COLOR_CARD, dp(16)));
 
         card.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             @Override
@@ -816,11 +1093,9 @@ public final class PortalLauncherActivity extends Activity {
                     focusedApp = entry;
                     focusedInRunningRow = false;
                 }
-                v.setBackground(makeRoundedRect(
-                        hasFocus ? COLOR_CARD_FOCUSED : COLOR_CARD,
-                        hasFocus ? COLOR_BORDER_FOCUSED : COLOR_BORDER,
-                        dp(hasFocus ? 2 : 1),
-                        dp(16)));
+                v.setBackground(hasFocus
+                        ? makeGlassRect(COLOR_CARD_FOCUSED, dp(16), true)
+                        : LiquidGlassDrawable.subtleCard(COLOR_CARD, dp(16)));
             }
         });
 
@@ -880,7 +1155,7 @@ public final class PortalLauncherActivity extends Activity {
 
         TextView pkgView = new TextView(this);
         pkgView.setText(entry.packageName);
-        pkgView.setTextColor(COLOR_TEXT_SECONDARY);
+        pkgView.setTextColor(COLOR_TEXT_TERTIARY);
         pkgView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         pkgView.setSingleLine(true);
         pkgView.setEllipsize(TextUtils.TruncateAt.END);
@@ -1053,6 +1328,210 @@ public final class PortalLauncherActivity extends Activity {
         }
     }
 
+    private FrameLayout buildInstallOverlay() {
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setBackgroundColor(Color.parseColor("#B806070A"));
+        scrim.setClickable(true);
+        scrim.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideInstallModal();
+            }
+        });
+        scrim.setFocusable(false);
+        scrim.setFocusableInTouchMode(false);
+        scrim.setDefaultFocusHighlightEnabled(false);
+        scrim.setVisibility(View.GONE);
+
+        LinearLayout dialog = new LinearLayout(this);
+        dialog.setOrientation(LinearLayout.HORIZONTAL);
+        dialog.setGravity(Gravity.CENTER_VERTICAL);
+        dialog.setPadding(dp(26), dp(24), dp(26), dp(24));
+        dialog.setClickable(true);
+        dialog.setFocusable(false);
+        dialog.setFocusableInTouchMode(false);
+        dialog.setDefaultFocusHighlightEnabled(false);
+        dialog.setBackground(LiquidGlassDrawable.floatingPill(Color.parseColor("#EE16181D"), dp(22)));
+
+        // Left: Crisp white rounded QR card
+        final int qrRadius = dp(14);
+        FrameLayout qrFrame = new FrameLayout(this);
+        qrFrame.setBackgroundColor(Color.WHITE);
+        qrFrame.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), qrRadius);
+            }
+        });
+        qrFrame.setClipToOutline(true);
+
+        installQrView = new ImageView(this);
+        installQrView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrFrame.addView(installQrView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(dp(188), dp(188));
+        qrLp.rightMargin = dp(24);
+        dialog.addView(qrFrame, qrLp);
+
+        // Right: Title, URL pill, live status, Close button
+        LinearLayout rightCol = new LinearLayout(this);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView title = new TextView(this);
+        title.setText("无线安装应用");
+        title.setTextColor(COLOR_TEXT_PRIMARY);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        rightCol.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("手机或电脑浏览器扫码，或在同局域网访问下方地址上传 APK");
+        sub.setTextColor(COLOR_TEXT_SECONDARY);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        sub.setPadding(0, dp(5), 0, dp(12));
+        rightCol.addView(sub);
+
+        installUrlView = new TextView(this);
+        installUrlView.setTextColor(COLOR_TEXT_PRIMARY);
+        installUrlView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        installUrlView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        installUrlView.setPadding(dp(14), dp(9), dp(14), dp(9));
+        installUrlView.setBackground(LiquidGlassDrawable.subtleCard(Color.parseColor("#18FFFFFF"), dp(12)));
+        rightCol.addView(installUrlView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        installStatusView = new TextView(this);
+        installStatusView.setTextColor(COLOR_TEXT_SECONDARY);
+        installStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        installStatusView.setPadding(dp(2), dp(12), dp(2), dp(16));
+        installStatusView.setMinLines(2);
+        rightCol.addView(installStatusView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+
+        installCloseBtn = createActionPill("关闭", COLOR_CARD, COLOR_CARD_FOCUSED);
+        installCloseBtn.setPadding(dp(24), dp(9), dp(24), dp(9));
+        installCloseBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideInstallModal();
+            }
+        });
+        btnRow.addView(installCloseBtn);
+        rightCol.addView(btnRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        dialog.addView(rightCol, new LinearLayout.LayoutParams(
+                dp(360), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        scrim.addView(dialog, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        return scrim;
+    }
+
+    private boolean isInstallModalVisible() {
+        return installOverlay != null && installOverlay.getVisibility() == View.VISIBLE;
+    }
+
+    private void showInstallModal() {
+        String ip = PortalSystemHelper.getWifiIpAddress(this);
+        if (ip == null || ip.isEmpty()) {
+            showBanner("请先连接 Wi-Fi 再使用无线安装", true);
+            return;
+        }
+        if (getEffectiveTlsPort() <= 0) {
+            showBanner("请先在快捷侧边栏开启无线 ADB 并等待就绪", true);
+            return;
+        }
+
+        stopApkWebServer();
+        apkWebServer = new PortalApkWebServer(
+                this,
+                new PortalApkWebServer.TlsPortProvider() {
+                    @Override
+                    public int getEffectiveTlsPort() {
+                        return PortalLauncherActivity.this.getEffectiveTlsPort();
+                    }
+                },
+                new PortalApkWebServer.Callback() {
+                    @Override
+                    public void onStatusChanged(final String statusText, final boolean isError, final boolean isSuccess) {
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (installStatusView == null) {
+                                    return;
+                                }
+                                installStatusView.setText(statusText);
+                                if (isError) {
+                                    installStatusView.setTextColor(COLOR_ACCENT_RED);
+                                } else if (isSuccess) {
+                                    installStatusView.setTextColor(COLOR_ACCENT_GREEN);
+                                } else {
+                                    installStatusView.setTextColor(COLOR_TEXT_PRIMARY);
+                                }
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onAppInstalled(final String fileName) {
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    refreshAll(false);
+                                    showBanner("已安装 " + fileName, false);
+                                }
+                            }
+                        });
+                    }
+                });
+
+        int port;
+        try {
+            port = apkWebServer.start();
+        } catch (Exception e) {
+            stopApkWebServer();
+            showBanner("启动局域网服务失败：" + e.getMessage(), true);
+            return;
+        }
+
+        String url = "http://" + ip + ":" + port;
+        installUrlView.setText(url);
+        Bitmap qr = QrCodeGenerator.createBitmap(url, dp(188));
+        installQrView.setImageBitmap(qr);
+        installStatusView.setText("等待上传 APK...（上传后自动静默安装并清理临时文件）");
+        installStatusView.setTextColor(COLOR_TEXT_SECONDARY);
+
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        installOverlay.setVisibility(View.VISIBLE);
+        installCloseBtn.post(new Runnable() {
+            @Override
+            public void run() {
+                installCloseBtn.requestFocus();
+            }
+        });
+    }
+
+    private void hideInstallModal() {
+        stopApkWebServer();
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (installOverlay != null) {
+            installOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    private void stopApkWebServer() {
+        if (apkWebServer != null) {
+            apkWebServer.stop();
+            apkWebServer = null;
+        }
+    }
+
     private FrameLayout buildUninstallOverlay() {
         FrameLayout scrim = new FrameLayout(this);
         scrim.setBackgroundColor(Color.parseColor("#B8050912"));
@@ -1070,7 +1549,7 @@ public final class PortalLauncherActivity extends Activity {
         dialog.setOrientation(LinearLayout.VERTICAL);
         dialog.setPadding(dp(24), dp(22), dp(24), dp(20));
         dialog.setClickable(true);
-        dialog.setBackground(makeRoundedRect(Color.parseColor("#162033"), COLOR_BORDER_FOCUSED, dp(1), dp(18)));
+        dialog.setBackground(LiquidGlassDrawable.floatingPill(Color.parseColor("#EB181A1F"), dp(20)));
 
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1220,11 +1699,11 @@ public final class PortalLauncherActivity extends Activity {
     private void showBanner(String message, boolean isError) {
         mainHandler.removeCallbacks(hideBannerRunnable);
         bannerView.setText(message);
-        bannerView.setBackground(makeRoundedRect(
-                isError ? Color.parseColor("#7F1D1D") : Color.parseColor("#1E293B"),
+        bannerView.setBackground(makeGlassRect(
+                isError ? Color.parseColor("#DD5B1B1B") : Color.parseColor("#E61C1E24"),
                 isError ? COLOR_ACCENT_RED : COLOR_BORDER_FOCUSED,
-                dp(1),
-                dp(20)));
+                dp(20),
+                true));
         bannerView.setVisibility(View.VISIBLE);
         mainHandler.postDelayed(hideBannerRunnable, 3200L);
     }
@@ -1344,7 +1823,6 @@ public final class PortalLauncherActivity extends Activity {
 
     private View createRoundedIconView(Drawable drawable, int sizePx, final int radiusPx) {
         FrameLayout container = new FrameLayout(this);
-        container.setBackground(makeRoundedRect(Color.parseColor("#111827"), Color.parseColor("#2A3954"), dp(1), radiusPx));
         container.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View view, Outline outline) {
@@ -1358,6 +1836,14 @@ public final class PortalLauncherActivity extends Activity {
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         container.addView(iv, new FrameLayout.LayoutParams(sizePx, sizePx));
         return container;
+    }
+
+    private Drawable makeGlassRect(int fillColor, int radiusPx, boolean focused) {
+        return LiquidGlassDrawable.card(fillColor, COLOR_BORDER_FOCUSED, radiusPx, focused);
+    }
+
+    private Drawable makeGlassRect(int fillColor, int glowColor, int radiusPx, boolean focused) {
+        return LiquidGlassDrawable.card(fillColor, glowColor, radiusPx, focused);
     }
 
     private GradientDrawable makeRoundedRect(int fillColor, int strokeColor, int strokePx, int radiusPx) {

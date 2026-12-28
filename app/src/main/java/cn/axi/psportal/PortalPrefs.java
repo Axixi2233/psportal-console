@@ -10,6 +10,11 @@ final class PortalPrefs {
     private static final String PREF_NAME = "portal_console_prefs";
     private static final String KEY_AUTO_WIFI_ADB = "auto_wifi_adb";
     private static final String KEY_SCREEN_TIMEOUT_MS = "screen_timeout_ms";
+    private static final String KEY_APP_SORT_MODE = "app_sort_mode";
+
+    static final int APP_SORT_RECENT = 0;
+    static final int APP_SORT_INSTALL_TIME = 1;
+    static final int APP_SORT_NAME = 2;
 
     private PortalPrefs() {
     }
@@ -33,5 +38,33 @@ final class PortalPrefs {
 
     static void setPreferredScreenTimeoutMs(Context context, int timeoutMs) {
         prefs(context).edit().putInt(KEY_SCREEN_TIMEOUT_MS, timeoutMs).apply();
+    }
+
+    static int getAppSortMode(Context context) {
+        int mode = prefs(context).getInt(KEY_APP_SORT_MODE, APP_SORT_RECENT);
+        if (mode < APP_SORT_RECENT || mode > APP_SORT_NAME) {
+            return APP_SORT_RECENT;
+        }
+        return mode;
+    }
+
+    static void setAppSortMode(Context context, int sortMode) {
+        prefs(context).edit().putInt(KEY_APP_SORT_MODE, sortMode).apply();
+    }
+
+    static int nextAppSortMode(int current) {
+        return (current + 1) % 3;
+    }
+
+    static String getAppSortLabel(int sortMode) {
+        switch (sortMode) {
+            case APP_SORT_INSTALL_TIME:
+                return "安装时间";
+            case APP_SORT_NAME:
+                return "名称";
+            case APP_SORT_RECENT:
+            default:
+                return "最近使用";
+        }
     }
 }

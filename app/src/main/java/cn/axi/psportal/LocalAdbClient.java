@@ -6,7 +6,10 @@ import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -53,6 +56,11 @@ final class LocalAdbClient {
     private static final int ADB_MAXDATA = 256 * 1024;
     private static final int CONNECT_TIMEOUT_MS = 2500;
     private static final int READ_TIMEOUT_MS = 4500;
+    private static final int INSTALL_TIMEOUT_MS = 120_000;
+
+    interface InstallProgressListener {
+        void onInstallProgress(int percent);
+    }
 
     static final class ShellResult {
         final boolean ok;
@@ -250,6 +258,162 @@ final class LocalAdbClient {
             return new ShellResult(false, "", "不能卸载控制台自身");
         }
         return runShellViaTls(context, tlsPort, "pm uninstall " + packageName);
+    }
+
+    /**
+     * Streams a local APK file directly into Android PackageManager over loopback ADB-TLS
+     * using `exec:cmd package install -r -S <size>` (8-bit clean binary pipe, no PTY mangling,
+     * zero temp files on /sdcard or /data/local/tmp).
+     */
+    static ShellResult installApkFile(
+            Context context,
+            int tlsPort,
+            File apkFile,
+            InstallProgressListener progressListener) {
+        if (tlsPort <= 0) {
+            return new ShellResult(false, "", "无线 ADB 端口未就绪");
+        }
+        if (apkFile == null || !apkFile.exists() || apkFile.length() <= 0) {
+            return new ShellResult(false, "", "安装包文件无效");
+        }
+        final long totalBytes = apkFile.length();
+        try {
+            LocalAdbKeyStore ks = LocalAdbKeyStore.loadOrCreate(context);
+            SSLContext sslContext = buildSslContext(ks);
+
+            try (Socket raw = new Socket()) {
+                raw.connect(new InetSocketAddress("127.0.0.1", tlsPort), CONNECT_TIMEOUT_MS);
+                raw.setSoTimeout(INSTALL_TIMEOUT_MS);
+
+                OutputStream plainOut = raw.getOutputStream();
+                DataInputStream plainIn = new DataInputStream(raw.getInputStream());
+
+                writePacket(plainOut, A_CNXN, ADB_VERSION, ADB_MAXDATA, "host::\0".getBytes(StandardCharsets.UTF_8));
+                AdbPacket firstReply = readPacket(plainIn);
+
+                OutputStream out;
+                DataInputStream in;
+                SSLSocket ssl = null;
+                int peerMaxData;
+                if (firstReply.cmd == A_STLS) {
+                    writePacket(plainOut, A_STLS, STLS_VERSION, 0, null);
+                    ssl = (SSLSocket) sslContext.getSocketFactory()
+                            .createSocket(raw, "127.0.0.1", tlsPort, true);
+                    ssl.setSoTimeout(INSTALL_TIMEOUT_MS);
+                    ssl.startHandshake();
+                    out = ssl.getOutputStream();
+                    in = new DataInputStream(ssl.getInputStream());
+                    AdbPacket tlsCnxn = readPacket(in);
+                    if (tlsCnxn.cmd != A_CNXN) {
+                        return new ShellResult(false, "", "TLS 握手失败 (cmd=0x" + Integer.toHexString(tlsCnxn.cmd) + ")");
+                    }
+                    peerMaxData = tlsCnxn.arg1;
+                } else if (firstReply.cmd == A_CNXN) {
+                    out = plainOut;
+                    in = plainIn;
+                    peerMaxData = firstReply.arg1;
+                } else {
+                    return new ShellResult(false, "", "本地无线 ADB 未授权或握手失败");
+                }
+
+                int chunkCap = Math.min(64 * 1024, Math.max(4096, peerMaxData > 0 ? peerMaxData : 64 * 1024));
+                int localId = 1;
+                String execCmd = "exec:cmd package install -r -S " + totalBytes + "\0";
+                writePacket(out, A_OPEN, localId, 0, execCmd.getBytes(StandardCharsets.UTF_8));
+
+                int remoteId = 0;
+                ByteArrayOutputStream captured = new ByteArrayOutputStream();
+                while (remoteId == 0) {
+                    AdbPacket pkt = readPacket(in);
+                    if (pkt.cmd == A_OKAY && pkt.arg1 == localId) {
+                        remoteId = pkt.arg0;
+                    } else if (pkt.cmd == A_CLSE && pkt.arg1 == localId) {
+                        return new ShellResult(false, "", "安装通道被系统关闭");
+                    }
+                }
+
+                boolean remoteClosed = false;
+                byte[] buf = new byte[chunkCap];
+                long sent = 0;
+                int lastPct = -1;
+                try (InputStream fis = new FileInputStream(apkFile)) {
+                    int n;
+                    while (!remoteClosed && (n = fis.read(buf)) > 0) {
+                        byte[] chunk;
+                        if (n == buf.length) {
+                            chunk = buf;
+                        } else {
+                            chunk = new byte[n];
+                            System.arraycopy(buf, 0, chunk, 0, n);
+                        }
+                        writePacket(out, A_WRTE, localId, remoteId, chunk);
+                        sent += n;
+
+                        // Wait for flow-control OKAY while draining any stdout WRTE packets
+                        while (true) {
+                            AdbPacket pkt = readPacket(in);
+                            if (pkt.cmd == A_OKAY && pkt.arg1 == localId) {
+                                break;
+                            } else if (pkt.cmd == A_WRTE && pkt.arg1 == localId) {
+                                if (pkt.data.length > 0) {
+                                    captured.write(pkt.data, 0, pkt.data.length);
+                                }
+                                writePacket(out, A_OKAY, localId, remoteId, null);
+                            } else if (pkt.cmd == A_CLSE && pkt.arg1 == localId) {
+                                remoteClosed = true;
+                                break;
+                            }
+                        }
+
+                        if (progressListener != null) {
+                            int pct = (int) Math.min(99L, (sent * 100L) / totalBytes);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                progressListener.onInstallProgress(pct);
+                            }
+                        }
+                    }
+                }
+
+                // Drain remaining installer output until CLSE
+                while (!remoteClosed) {
+                    AdbPacket pkt;
+                    try {
+                        pkt = readPacket(in);
+                    } catch (EOFException eof) {
+                        break;
+                    }
+                    if (pkt.cmd == A_WRTE && pkt.arg1 == localId) {
+                        if (pkt.data.length > 0) {
+                            captured.write(pkt.data, 0, pkt.data.length);
+                        }
+                        writePacket(out, A_OKAY, localId, remoteId, null);
+                    } else if (pkt.cmd == A_CLSE && pkt.arg1 == localId) {
+                        try {
+                            writePacket(out, A_CLSE, localId, remoteId, null);
+                        } catch (IOException ignored) {
+                        }
+                        break;
+                    }
+                }
+
+                if (ssl != null) {
+                    try {
+                        ssl.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                if (progressListener != null) {
+                    progressListener.onInstallProgress(100);
+                }
+                String output = captured.toString("UTF-8").trim();
+                boolean success = output.contains("Success");
+                return new ShellResult(success, output, success ? null : (output.isEmpty() ? "安装无响应" : output));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Local ADB-TLS APK install failed (port=" + tlsPort + ")", e);
+            return new ShellResult(false, "", e.getMessage());
+        }
     }
 
     static ShellResult forceStopPackages(Context context, int tlsPort, List<String> packageNames) {

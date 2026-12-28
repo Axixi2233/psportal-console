@@ -11,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.drawable.Drawable;
@@ -31,6 +32,7 @@ import android.util.Log;
 
 import java.io.File;
 import java.lang.reflect.Method;
+import java.text.Collator;
 import java.util.Locale;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -74,6 +76,8 @@ final class PortalSystemHelper {
         final String label;
         final Drawable icon;
         long lastTimeUsed;
+        long firstInstallTime;
+        long lastUpdateTime;
 
         AppEntry(String packageName, String activityName, String label, Drawable icon) {
             this.packageName = packageName;
@@ -344,6 +348,38 @@ final class PortalSystemHelper {
         }
     }
 
+    static final int MIN_BRIGHTNESS = 10;
+
+    static int getScreenBrightness(Context context) {
+        int val = Settings.System.getInt(
+                context.getContentResolver(),
+                Settings.System.SCREEN_BRIGHTNESS,
+                200);
+        return Math.max(MIN_BRIGHTNESS, Math.min(255, val));
+    }
+
+    static int setScreenBrightness(Context context, int brightness) {
+        int clamped = Math.max(MIN_BRIGHTNESS, Math.min(255, brightness));
+        if (!hasWriteSettings(context)) {
+            Log.w(TAG, "Missing WRITE_SETTINGS; cannot change screen_brightness");
+            return getScreenBrightness(context);
+        }
+        try {
+            Settings.System.putInt(
+                    context.getContentResolver(),
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+            Settings.System.putInt(
+                    context.getContentResolver(),
+                    Settings.System.SCREEN_BRIGHTNESS,
+                    clamped);
+            return clamped;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Failed to update screen_brightness", e);
+            return getScreenBrightness(context);
+        }
+    }
+
     static int getScreenOffTimeoutMs(Context context) {
         return Settings.System.getInt(
                 context.getContentResolver(),
@@ -433,9 +469,8 @@ final class PortalSystemHelper {
         }
     }
 
-    static String getBatteryText(Context context) {
+    static int getBatteryPercent(Context context) {
         int level = -1;
-        boolean charging = false;
         Intent status = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if (status != null) {
             int rawLevel = status.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
@@ -443,9 +478,6 @@ final class PortalSystemHelper {
             if (rawLevel >= 0 && scale > 0) {
                 level = (rawLevel * 100) / scale;
             }
-            int state = status.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-            charging = state == BatteryManager.BATTERY_STATUS_CHARGING
-                    || state == BatteryManager.BATTERY_STATUS_FULL;
         }
         if (level < 0) {
             BatteryManager bm = (BatteryManager) context.getSystemService(Context.BATTERY_SERVICE);
@@ -453,10 +485,25 @@ final class PortalSystemHelper {
                 level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
             }
         }
+        return level;
+    }
+
+    static boolean isBatteryCharging(Context context) {
+        Intent status = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (status == null) {
+            return false;
+        }
+        int state = status.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        return state == BatteryManager.BATTERY_STATUS_CHARGING
+                || state == BatteryManager.BATTERY_STATUS_FULL;
+    }
+
+    static String getBatteryText(Context context) {
+        int level = getBatteryPercent(context);
         if (level < 0) {
             return "--%";
         }
-        return (charging ? "⚡ " : "") + level + "%";
+        return (isBatteryCharging(context) ? "⚡ " : "") + level + "%";
     }
 
     static String getStorageText() {
@@ -503,7 +550,16 @@ final class PortalSystemHelper {
             CharSequence rawLabel = ri.loadLabel(pm);
             String label = rawLabel != null ? rawLabel.toString().trim() : pkg;
             Drawable icon = ri.loadIcon(pm);
-            result.add(new AppEntry(pkg, ri.activityInfo.name, label, icon));
+            AppEntry entry = new AppEntry(pkg, ri.activityInfo.name, label, icon);
+            try {
+                PackageInfo pi = pm.getPackageInfo(pkg, 0);
+                if (pi != null) {
+                    entry.firstInstallTime = pi.firstInstallTime;
+                    entry.lastUpdateTime = pi.lastUpdateTime;
+                }
+            } catch (Exception ignored) {
+            }
+            result.add(entry);
         }
 
         Map<String, Long> usageMap = queryRecentUsageMap(context);
@@ -514,16 +570,45 @@ final class PortalSystemHelper {
             }
         }
 
-        Collections.sort(result, new Comparator<AppEntry>() {
+        sortUserApps(result, PortalPrefs.getAppSortMode(context));
+        return result;
+    }
+
+    static void sortUserApps(List<AppEntry> apps, final int sortMode) {
+        if (apps == null || apps.size() <= 1) {
+            return;
+        }
+        final Collator collator = Collator.getInstance(Locale.CHINA);
+        collator.setStrength(Collator.PRIMARY);
+        Collections.sort(apps, new Comparator<AppEntry>() {
             @Override
             public int compare(AppEntry a, AppEntry b) {
-                if (a.lastTimeUsed != b.lastTimeUsed) {
-                    return Long.compare(b.lastTimeUsed, a.lastTimeUsed);
+                if (sortMode == PortalPrefs.APP_SORT_INSTALL_TIME) {
+                    long ta = a.lastUpdateTime > 0L ? a.lastUpdateTime : a.firstInstallTime;
+                    long tb = b.lastUpdateTime > 0L ? b.lastUpdateTime : b.firstInstallTime;
+                    if (ta != tb) {
+                        return Long.compare(tb, ta);
+                    }
+                    if (a.firstInstallTime != b.firstInstallTime) {
+                        return Long.compare(b.firstInstallTime, a.firstInstallTime);
+                    }
+                } else if (sortMode == PortalPrefs.APP_SORT_RECENT) {
+                    if (a.lastTimeUsed != b.lastTimeUsed) {
+                        return Long.compare(b.lastTimeUsed, a.lastTimeUsed);
+                    }
+                    long ta = a.lastUpdateTime > 0L ? a.lastUpdateTime : a.firstInstallTime;
+                    long tb = b.lastUpdateTime > 0L ? b.lastUpdateTime : b.firstInstallTime;
+                    if (ta != tb) {
+                        return Long.compare(tb, ta);
+                    }
+                }
+                int cmp = collator.compare(a.label, b.label);
+                if (cmp != 0) {
+                    return cmp;
                 }
                 return a.label.compareToIgnoreCase(b.label);
             }
         });
-        return result;
     }
 
     static List<AppEntry> extractRecentApps(List<AppEntry> allUserApps, int limit) {
@@ -608,6 +693,7 @@ final class PortalSystemHelper {
     }
 
     static boolean launchStockHome(Context context) {
+        PortalHotkeyService.notifyForegroundPackage(STOCK_HOME_PACKAGE);
         Intent intent = new Intent(Intent.ACTION_MAIN);
         intent.addCategory(Intent.CATEGORY_LAUNCHER);
         intent.setComponent(new ComponentName(STOCK_HOME_PACKAGE, STOCK_HOME_ACTIVITY));

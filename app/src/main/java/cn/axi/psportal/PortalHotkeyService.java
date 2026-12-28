@@ -37,6 +37,7 @@ public final class PortalHotkeyService extends AccessibilityService {
     private AudioManager audioManager;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback wifiCallback;
+    private PortalQuickMenuOverlay quickMenuOverlay;
 
     private boolean volUpDown;
     private boolean volDownDown;
@@ -95,8 +96,36 @@ public final class PortalHotkeyService extends AccessibilityService {
         return service.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
     }
 
+    static boolean performBackAction() {
+        PortalHotkeyService service = sInstance;
+        if (service == null) {
+            return false;
+        }
+        return service.performGlobalAction(GLOBAL_ACTION_BACK);
+    }
+
     static boolean isServiceRunning() {
         return sInstance != null;
+    }
+
+    static boolean openQuickMenu() {
+        PortalHotkeyService service = sInstance;
+        if (service == null || service.quickMenuOverlay == null) {
+            return false;
+        }
+        service.quickMenuOverlay.show();
+        return true;
+    }
+
+    static void notifyForegroundPackage(String packageName) {
+        PortalHotkeyService service = sInstance;
+        if (service != null && service.quickMenuOverlay != null) {
+            service.quickMenuOverlay.onForegroundPackageChanged(packageName);
+        }
+    }
+
+    void openConsoleActivity() {
+        launchConsole(SystemClock.uptimeMillis());
     }
 
     @Override
@@ -107,7 +136,9 @@ public final class PortalHotkeyService extends AccessibilityService {
         resetState();
         registerWifiCallback();
         scheduleEnsureWifiAdb();
-        Log.i(TAG, "PortalHotkeyService connected (Vol+ + Vol- -> PortalLauncherActivity, chord=" + CHORD_WINDOW_MS + "ms)");
+        quickMenuOverlay = new PortalQuickMenuOverlay(this);
+        quickMenuOverlay.attach();
+        Log.i(TAG, "PortalHotkeyService connected (Vol+ + Vol- -> PortalLauncherActivity, chord=" + CHORD_WINDOW_MS + "ms, QuickMenu overlay active)");
     }
 
     @Override
@@ -124,7 +155,15 @@ public final class PortalHotkeyService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // Not used: this service only filters hardware key events.
+        if (event == null || quickMenuOverlay == null) {
+            return;
+        }
+        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            CharSequence pkg = event.getPackageName();
+            if (pkg != null) {
+                quickMenuOverlay.onForegroundPackageChanged(pkg.toString());
+            }
+        }
     }
 
     @Override
@@ -169,6 +208,9 @@ public final class PortalHotkeyService extends AccessibilityService {
                 pendingSingleKey = 0;
                 if (!comboActive) {
                     comboActive = true;
+                    if (quickMenuOverlay != null && quickMenuOverlay.isVisible()) {
+                        quickMenuOverlay.dismiss();
+                    }
                     launchConsole(now);
                 }
                 return true;
@@ -303,6 +345,10 @@ public final class PortalHotkeyService extends AccessibilityService {
     private void cleanup() {
         mainHandler.removeCallbacks(ensureWifiAdbRunnable);
         stopVolumeRepeat();
+        if (quickMenuOverlay != null) {
+            quickMenuOverlay.destroy();
+            quickMenuOverlay = null;
+        }
         if (connectivityManager != null && wifiCallback != null) {
             try {
                 connectivityManager.unregisterNetworkCallback(wifiCallback);
