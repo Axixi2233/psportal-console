@@ -26,6 +26,18 @@
 
 ---
 
+## 配套 ESP32 引导固件（`psportal-esp32`）
+
+如果你希望开箱自动部署本控制台（免手动执行 ADB 安装、授权与密钥写入），推荐配合姊妹开源项目使用：
+
+- **ESP32 引导固件仓库**：[Axixi2233/psportal-esp32](https://github.com/Axixi2233/psportal-esp32)
+  - 适用于 **PS Portal ≤ 7.x（Android 13）**，支持 **ESP32-S3**（亦兼容 ESP32 / ESP32-C3），暂不支持 8.0.0（Android 15）；
+  - 默认内置本项目的 `portal-console.apk`，引导时自动完成安装、授予持久化权限并将本机回环公钥（`portal@local`）写入 `/data/misc/adb/adb_keys`；
+  - 已适配国内 Wi-Fi 联网校验节点（小米 / 华为 Captive Portal）与未登录 PSN 账号的 7.x 登录页触发入口；
+  - 支持 `--export` 一键导出 4 MB 单文件固件，可直接通过网页版 `esptool-js` 刷写。
+
+---
+
 ## 成品下载（引导固件 + Portal 控制台 + 适配版串流端）
 
 包含 **ESP32-S3 引导固件（已内置 Portal 控制台）**、**PS Portal 适配版月光（PC 串流）** 以及 **遥光（PS 串流）**：
@@ -58,7 +70,7 @@ signing.keyPassword=your_key_password
 
 ## 首次安装与一键初始化（手动 ADB 方式）
 
-> 如果你使用的是已集成 `portal-console.apk` 的定制版 ESP32-S3 引导固件，引导脚本会自动完成安装、授权和本机回环密钥写入，可跳过本节。
+> 如果你使用的是已集成 `portal-console.apk` 的定制版 ESP32-S3 引导固件（见 [Axixi2233/psportal-esp32](https://github.com/Axixi2233/psportal-esp32)），引导脚本会自动完成安装、授权和本机回环密钥写入，可跳过本节。
 
 以设备地址 `192.168.x.x:5555` 为例（PS Portal 精简了 Android 原生「设置」App，首次用新电脑 `adb connect <IP>:5555` 时在 Portal 屏幕上点选「一律允许 → 允许」即可）：
 
