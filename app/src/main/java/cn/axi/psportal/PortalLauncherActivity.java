@@ -430,16 +430,7 @@ public final class PortalLauncherActivity extends Activity {
         mainColumn.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 2. Scrollable Main Content (Live Running Tasks + All Apps Grid)
-        ScrollView bodyScroll = new ScrollView(this);
-        bodyScroll.setVerticalScrollBarEnabled(false);
-        bodyScroll.setFocusable(false);
-        bodyScroll.setDefaultFocusHighlightEnabled(false);
-
-        LinearLayout bodyContent = new LinearLayout(this);
-        bodyContent.setOrientation(LinearLayout.VERTICAL);
-
-        // 2a. Live Running section header with right-aligned Refresh + "清理全部后台"
+        // 2. Fixed Live Running section header with right-aligned Refresh + "清理全部后台"
         LinearLayout runningHeader = new LinearLayout(this);
         runningHeader.setOrientation(LinearLayout.HORIZONTAL);
         runningHeader.setGravity(Gravity.CENTER_VERTICAL);
@@ -449,18 +440,6 @@ public final class PortalLauncherActivity extends Activity {
         runningSectionTitle.setPadding(dp(2), 0, 0, 0);
         runningHeader.addView(runningSectionTitle, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        FrameLayout refreshIconBtn = createSectionIconButton(
-                PortalQuickMenuOverlay.PsIconView.ICON_REFRESH,
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        refreshAll(true);
-                    }
-                });
-        LinearLayout.LayoutParams refreshLp = new LinearLayout.LayoutParams(dp(32), dp(32));
-        refreshLp.rightMargin = dp(8);
-        runningHeader.addView(refreshIconBtn, refreshLp);
 
         LinearLayout clearAllBtn = new LinearLayout(this);
         clearAllBtn.setOrientation(LinearLayout.HORIZONTAL);
@@ -491,15 +470,27 @@ public final class PortalLauncherActivity extends Activity {
         clearAllBtn.addView(trashIcon, trashLp);
 
         TextView clearAllLabel = new TextView(this);
-        clearAllLabel.setText("清理全部后台");
+        clearAllLabel.setText("清理后台");
         clearAllLabel.setTextColor(COLOR_TEXT_PRIMARY);
         clearAllLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         clearAllLabel.setTypeface(Typeface.DEFAULT_BOLD);
         clearAllBtn.addView(clearAllLabel);
 
-        runningHeader.addView(clearAllBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        bodyContent.addView(runningHeader, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams clearAllLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clearAllLp.rightMargin = dp(8);
+        runningHeader.addView(clearAllBtn, clearAllLp);
+
+        FrameLayout refreshIconBtn = createSectionIconButton(
+                PortalQuickMenuOverlay.PsIconView.ICON_REFRESH,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        refreshAll(true);
+                    }
+                });
+        runningHeader.addView(refreshIconBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
+        mainColumn.addView(runningHeader, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         HorizontalScrollView recentScroll = new HorizontalScrollView(this);
@@ -510,13 +501,14 @@ public final class PortalLauncherActivity extends Activity {
         recentRow.setOrientation(LinearLayout.HORIZONTAL);
         recentRow.setPadding(dp(2), dp(6), dp(2), dp(14));
         recentScroll.addView(recentRow);
-        bodyContent.addView(recentScroll);
+        mainColumn.addView(recentScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 3b. All User Apps section with right-aligned Sort switcher pill
+        // 3. Fixed All User Apps header with right-aligned Sort + Install pills
         LinearLayout appsHeader = new LinearLayout(this);
         appsHeader.setOrientation(LinearLayout.HORIZONTAL);
         appsHeader.setGravity(Gravity.CENTER_VERTICAL);
-        appsHeader.setPadding(0, dp(2), 0, dp(4));
+        appsHeader.setPadding(0, dp(2), 0, dp(6));
 
         TextView appsTitle = createSectionTitle("全部应用");
         appsTitle.setPadding(dp(2), 0, 0, 0);
@@ -600,16 +592,25 @@ public final class PortalLauncherActivity extends Activity {
 
         appsHeader.addView(installBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        bodyContent.addView(appsHeader, new LinearLayout.LayoutParams(
+        mainColumn.addView(appsHeader, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 3b. Independent vertically scrollable All Apps grid
+        ScrollView appGridScroll = new ScrollView(this);
+        appGridScroll.setVerticalScrollBarEnabled(false);
+        appGridScroll.setVerticalFadingEdgeEnabled(true);
+        appGridScroll.setFadingEdgeLength(dp(14));
+        appGridScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        appGridScroll.setFocusable(false);
+        appGridScroll.setDefaultFocusHighlightEnabled(false);
 
         appGridContainer = new LinearLayout(this);
         appGridContainer.setOrientation(LinearLayout.VERTICAL);
-        appGridContainer.setPadding(0, dp(6), 0, dp(20));
-        bodyContent.addView(appGridContainer);
+        appGridContainer.setPadding(0, dp(4), 0, dp(16));
+        appGridScroll.addView(appGridContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        bodyScroll.addView(bodyContent);
-        mainColumn.addView(bodyScroll, new LinearLayout.LayoutParams(
+        mainColumn.addView(appGridScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // 4. Bottom Controller Hint Bar
