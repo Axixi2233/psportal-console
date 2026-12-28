@@ -33,7 +33,7 @@
 - **ESP32 引导固件仓库**：[Axixi2233/psportal-esp32](https://github.com/Axixi2233/psportal-esp32)
   - 适用于 **PS Portal ≤ 7.3.0（已验证 6.0.0 / 7.3.0，Android 13）**，支持 **ESP32-S3**（亦兼容 ESP32 / ESP32-C3）；**7.3.2** 已有社区 TLS 46 失败反馈，**8.0.0（Android 15）** 暂不支持；
   - 默认内置本项目的 `portal-console.apk`，引导时自动完成安装、授予持久化权限并将本机回环公钥（`portal@local`）写入 `/data/misc/adb/adb_keys`；
-  - 已适配国内 Wi-Fi 联网校验节点（小米 / 华为 Captive Portal）与未登录 PSN 账号的 ≤ 7.3.0 登录页触发入口；
+  - 已适配国内 Wi-Fi 联网校验节点（小米 / 华为 Captive Portal），支持 **设定 → 法律信息 → 其他文件 → 任意一个选项**、系统更新详情页与未登录 PSN 登录页多入口触发；
   - 支持 `--export` 一键导出 4 MB 单文件固件，可直接通过网页版 `esptool-js` 刷写。
 
 ---
