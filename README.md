@@ -1,6 +1,6 @@
 # PS Portal Console (`psportal-console`)
 
-专为 **PlayStation Portal**（Android 13 定制系统）打造的零依赖轻量级控制台、全局快捷侧边栏、迷你启动器与无线装包工具（包名 `cn.axi.psportal`，当前版本 `v1.1.0`，APK 仅约 **86 KB**）。采用与 PS Portal 官方黑灰色调统一的原厂级 **Android 13 AGSL 液态玻璃（Liquid Glass）** 界面，不替换系统默认桌面，不修改系统分区，全部权限与配置持久化保存在 `/data`。
+专为 **PlayStation Portal**（Android 13 定制系统）打造的零依赖轻量级控制台、全局快捷侧边栏、迷你启动器与无线装包工具（包名 `cn.axi.psportal`，当前版本 `v1.2.0`，APK 仅约 **88 KB**）。采用与 PS Portal 官方黑灰色调统一的原厂级 **Android 13 AGSL 液态玻璃（Liquid Glass）** 界面，不替换系统默认桌面，不修改系统分区，全部权限与配置持久化保存在 `/data`。
 
 ![Portal 控制台主界面](docs/screenshot-home.jpg)
 

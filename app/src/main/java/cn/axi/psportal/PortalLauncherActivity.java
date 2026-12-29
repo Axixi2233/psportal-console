@@ -103,6 +103,8 @@ public final class PortalLauncherActivity extends Activity {
     private TextView installStatusView;
     private TextView installCloseBtn;
     private PortalApkWebServer apkWebServer;
+    private FrameLayout quickMenuHost;
+    private PortalQuickMenuOverlay embeddedQuickMenu;
 
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener nsdListener;
@@ -193,6 +195,9 @@ public final class PortalLauncherActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (embeddedQuickMenu != null && embeddedQuickMenu.isVisible()) {
+            embeddedQuickMenu.dismissImmediate();
+        }
         stopNsdDiscovery();
         mainHandler.removeCallbacks(rediscoverTlsPortRunnable);
         mainHandler.removeCallbacks(periodicStatusRunnable);
@@ -200,6 +205,9 @@ public final class PortalLauncherActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (embeddedQuickMenu != null) {
+            embeddedQuickMenu.destroy();
+        }
         stopApkWebServer();
         stopNsdDiscovery();
         mainHandler.removeCallbacksAndMessages(null);
@@ -207,9 +215,22 @@ public final class PortalLauncherActivity extends Activity {
         super.onDestroy();
     }
 
+    private boolean isEmbeddedQuickMenuVisible() {
+        return embeddedQuickMenu != null && embeddedQuickMenu.isVisible();
+    }
+
+    private void openQuickMenu() {
+        if (PortalHotkeyService.openQuickMenu()) {
+            return;
+        }
+        if (embeddedQuickMenu != null) {
+            embeddedQuickMenu.show();
+        }
+    }
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
-        if (ev != null && !isUninstallModalVisible() && !isInstallModalVisible()) {
+        if (ev != null && !isUninstallModalVisible() && !isInstallModalVisible() && !isEmbeddedQuickMenuVisible()) {
             int action = ev.getActionMasked();
             if (action == android.view.MotionEvent.ACTION_DOWN) {
                 int screenW = getResources().getDisplayMetrics().widthPixels;
@@ -223,7 +244,7 @@ public final class PortalLauncherActivity extends Activity {
                 float dy = Math.abs(ev.getRawY() - edgeDownY);
                 if (dx >= dp(40) && dx > dy * 1.3f) {
                     edgeSwipeCandidate = false;
-                    PortalHotkeyService.openQuickMenu();
+                    openQuickMenu();
                     return true;
                 }
             } else if (action == android.view.MotionEvent.ACTION_UP
@@ -236,6 +257,12 @@ public final class PortalLauncherActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (isEmbeddedQuickMenuVisible()) {
+            if (embeddedQuickMenu.handleEmbeddedKeyEvent(event)) {
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
             if (isInstallModalVisible()) {
@@ -418,9 +445,7 @@ public final class PortalLauncherActivity extends Activity {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        if (!PortalHotkeyService.openQuickMenu()) {
-                            showBanner("无障碍服务未连接，无法打开快捷侧边栏", true);
-                        }
+                        openQuickMenu();
                     }
                 });
         LinearLayout.LayoutParams qmLp = new LinearLayout.LayoutParams(dp(36), dp(36));
@@ -635,6 +660,27 @@ public final class PortalLauncherActivity extends Activity {
         installOverlay = buildInstallOverlay();
         root.addView(installOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 5c. Embedded Quick Menu fallback host (works even when AccessibilityService is unbound / ungranted)
+        quickMenuHost = new FrameLayout(this);
+        quickMenuHost.setVisibility(View.GONE);
+        root.addView(quickMenuHost, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        embeddedQuickMenu = new PortalQuickMenuOverlay(
+                this,
+                quickMenuHost,
+                new PortalQuickMenuOverlay.FallbackCallback() {
+                    @Override
+                    public void onNotice(String message, boolean isError) {
+                        showBanner(message, isError);
+                    }
+
+                    @Override
+                    public void onStateChanged() {
+                        updateTopStatus();
+                        refreshRunningPackagesAsync(false);
+                    }
+                });
 
         // 6. Inline Feedback Banner
         bannerView = new TextView(this);

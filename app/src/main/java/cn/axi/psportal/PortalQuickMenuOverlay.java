@@ -59,12 +59,21 @@ final class PortalQuickMenuOverlay {
     private static final int COLOR_ACCENT_BLUE = Color.parseColor("#D4DAE6");
     private static final int COLOR_ACCENT_GREEN = Color.parseColor("#4ADE80");
 
+    interface FallbackCallback {
+        void onNotice(String message, boolean isError);
+        void onStateChanged();
+    }
+
+    private final Context appContext;
     private final PortalHotkeyService service;
+    private final FrameLayout embeddedHost;
+    private final FallbackCallback fallbackCallback;
     private final Context themedContext;
     private final WindowManager windowManager;
     private final AudioManager audioManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final SimpleDateFormat clockFormat = new SimpleDateFormat("HH:mm", Locale.getDefault());
+    private long lastPermissionNoticeAtMs;
 
     private View edgeStripView;
     private boolean edgeStripAttached;
@@ -121,10 +130,34 @@ final class PortalQuickMenuOverlay {
     };
 
     PortalQuickMenuOverlay(PortalHotkeyService service) {
+        this.appContext = service;
         this.service = service;
+        this.embeddedHost = null;
+        this.fallbackCallback = null;
         this.themedContext = new ContextThemeWrapper(service, android.R.style.Theme_DeviceDefault_NoActionBar);
         this.windowManager = (WindowManager) service.getSystemService(Context.WINDOW_SERVICE);
         this.audioManager = (AudioManager) service.getSystemService(Context.AUDIO_SERVICE);
+        if (audioManager != null) {
+            int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (max > 0) {
+                maxMusicVolume = max;
+            }
+        }
+    }
+
+    /**
+     * Embedded in-Activity fallback mode when AccessibilityService is not yet connected
+     * (e.g. before ADB initialization or during cold-boot rebind).
+     */
+    PortalQuickMenuOverlay(Context activityContext, FrameLayout embeddedHost, FallbackCallback callback) {
+        this.appContext = activityContext;
+        this.service = null;
+        this.embeddedHost = embeddedHost;
+        this.fallbackCallback = callback;
+        this.currentForegroundPackage = activityContext.getPackageName();
+        this.themedContext = activityContext;
+        this.windowManager = null;
+        this.audioManager = (AudioManager) activityContext.getSystemService(Context.AUDIO_SERVICE);
         if (audioManager != null) {
             int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
             if (max > 0) {
@@ -245,7 +278,7 @@ final class PortalQuickMenuOverlay {
     }
 
     private void showOnMainThread() {
-        if (windowManager == null) {
+        if (embeddedHost == null && windowManager == null) {
             return;
         }
         if (panelVisible && !panelAnimatingOut) {
@@ -257,32 +290,42 @@ final class PortalQuickMenuOverlay {
         }
 
         overlayRoot = buildQuickMenuOverlay();
-
-        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                        | WindowManager.LayoutParams.FLAG_FULLSCREEN,
-                PixelFormat.TRANSLUCENT);
-        lp.gravity = Gravity.TOP | Gravity.START;
-        panelWindowParams = lp;
         focusTemporarilyReleased = false;
 
-        try {
-            windowManager.addView(overlayRoot, lp);
+        if (embeddedHost != null) {
+            embeddedHost.setVisibility(View.VISIBLE);
+            embeddedHost.addView(overlayRoot, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             panelAttached = true;
             panelVisible = true;
             panelAnimatingOut = false;
             refreshDynamicState();
-            updateEdgeStripVisibility();
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to show Quick Menu overlay", e);
-            overlayRoot = null;
-            panelAttached = false;
-            panelVisible = false;
-            return;
+        } else {
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                            | WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            panelWindowParams = lp;
+
+            try {
+                windowManager.addView(overlayRoot, lp);
+                panelAttached = true;
+                panelVisible = true;
+                panelAnimatingOut = false;
+                refreshDynamicState();
+                updateEdgeStripVisibility();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to show Quick Menu overlay", e);
+                overlayRoot = null;
+                panelAttached = false;
+                panelVisible = false;
+                return;
+            }
         }
 
         final int widthPx = dp(PANEL_WIDTH_DP);
@@ -331,14 +374,19 @@ final class PortalQuickMenuOverlay {
                 .start();
     }
 
-    private void dismissImmediate() {
+    void dismissImmediate() {
         mainHandler.removeCallbacks(refreshClockRunnable);
         mainHandler.removeCallbacks(restorePanelFocusRunnable);
         focusTemporarilyReleased = false;
-        if (panelAttached && overlayRoot != null && windowManager != null) {
-            try {
-                windowManager.removeViewImmediate(overlayRoot);
-            } catch (Exception ignored) {
+        if (panelAttached && overlayRoot != null) {
+            if (embeddedHost != null) {
+                embeddedHost.removeView(overlayRoot);
+                embeddedHost.setVisibility(View.GONE);
+            } else if (windowManager != null) {
+                try {
+                    windowManager.removeViewImmediate(overlayRoot);
+                } catch (Exception ignored) {
+                }
             }
         }
         overlayRoot = null;
@@ -352,12 +400,86 @@ final class PortalQuickMenuOverlay {
         updateEdgeStripVisibility();
     }
 
+    boolean handleEmbeddedKeyEvent(KeyEvent event) {
+        if (!panelVisible || overlayRoot == null || event == null) {
+            return false;
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            int code = event.getKeyCode();
+            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
+                dismissAnimated();
+                return true;
+            }
+            View focused = overlayRoot.findFocus();
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                int dir = (code == KeyEvent.KEYCODE_DPAD_RIGHT) ? 1 : -1;
+                if (focused == brightnessCard) {
+                    stepBrightness(dir);
+                    return true;
+                }
+                if (focused == volumeCard) {
+                    stepVolume(dir);
+                    return true;
+                }
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (focused == null) {
+                    if (brightnessCard != null) {
+                        brightnessCard.requestFocus();
+                    }
+                    return true;
+                }
+                int dir = (code == KeyEvent.KEYCODE_DPAD_DOWN) ? View.FOCUS_DOWN : View.FOCUS_UP;
+                View next = focused.focusSearch(dir);
+                if (next == null || !isViewDescendant(next, overlayRoot)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isViewDescendant(View child, ViewGroup ancestor) {
+        if (child == null || ancestor == null) {
+            return false;
+        }
+        android.view.ViewParent p = child.getParent();
+        while (p != null) {
+            if (p == ancestor) {
+                return true;
+            }
+            p = p.getParent();
+        }
+        return false;
+    }
+
+    private void notifyUser(String message, boolean isError) {
+        if (fallbackCallback != null) {
+            fallbackCallback.onNotice(message, isError);
+        }
+    }
+
+    private void notifyPermissionThrottled(String message) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - lastPermissionNoticeAtMs > 1800L) {
+            lastPermissionNoticeAtMs = now;
+            notifyUser(message, true);
+        }
+    }
+
     /**
      * Send Android Back to the underlying app WITHOUT closing the Quick Menu sidebar.
      * Temporarily drops window focus (FLAG_NOT_FOCUSABLE) so GLOBAL_ACTION_BACK routes
      * to the app underneath, then restores focus shortly after for DualSense navigation.
      */
     private void dispatchBackToUnderlyingApp() {
+        if (embeddedHost != null) {
+            if (!PortalHotkeyService.performBackAction()) {
+                notifyUser("无障碍服务未连接，请先通过 ADB 初始化启用系统返回键", true);
+            }
+            return;
+        }
         if (!panelAttached || overlayRoot == null || panelWindowParams == null || windowManager == null) {
             PortalHotkeyService.performBackAction();
             return;
@@ -509,7 +631,9 @@ final class PortalQuickMenuOverlay {
             @Override
             public void onClick(View v) {
                 dismissImmediate();
-                service.openConsoleActivity();
+                if (service != null) {
+                    service.openConsoleActivity();
+                }
             }
         });
         cards.addView(consoleRow, cardMargins());
@@ -522,9 +646,18 @@ final class PortalQuickMenuOverlay {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        boolean next = !PortalSystemHelper.isWifiAdbEnabled(service);
-                        if (PortalSystemHelper.setWifiAdbEnabled(service, next)) {
-                            PortalPrefs.setAutoWifiAdbEnabled(service, next);
+                        if (!PortalSystemHelper.hasWriteSecureSettings(appContext)) {
+                            notifyUser("缺少 WRITE_SECURE_SETTINGS 授权，请先通过 ADB 初始化", true);
+                            return;
+                        }
+                        boolean next = !PortalSystemHelper.isWifiAdbEnabled(appContext);
+                        if (PortalSystemHelper.setWifiAdbEnabled(appContext, next)) {
+                            PortalPrefs.setAutoWifiAdbEnabled(appContext, next);
+                            if (fallbackCallback != null) {
+                                fallbackCallback.onStateChanged();
+                            }
+                        } else {
+                            notifyUser("切换无线 ADB 失败", true);
                         }
                         refreshDynamicState();
                     }
@@ -540,10 +673,19 @@ final class PortalQuickMenuOverlay {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        int current = PortalSystemHelper.getScreenOffTimeoutMs(service);
+                        if (!PortalSystemHelper.hasWriteSettings(appContext)) {
+                            notifyUser("缺少 WRITE_SETTINGS 授权，请先通过 ADB 初始化", true);
+                            return;
+                        }
+                        int current = PortalSystemHelper.getScreenOffTimeoutMs(appContext);
                         int next = PortalSystemHelper.nextTimeoutMs(current);
-                        if (PortalSystemHelper.setScreenOffTimeoutMs(service, next)) {
-                            PortalPrefs.setPreferredScreenTimeoutMs(service, next);
+                        if (PortalSystemHelper.setScreenOffTimeoutMs(appContext, next)) {
+                            PortalPrefs.setPreferredScreenTimeoutMs(appContext, next);
+                            if (fallbackCallback != null) {
+                                fallbackCallback.onStateChanged();
+                            }
+                        } else {
+                            notifyUser("修改息屏时长失败", true);
                         }
                         refreshDynamicState();
                     }
@@ -559,8 +701,18 @@ final class PortalQuickMenuOverlay {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        boolean next = !PortalSystemHelper.isDomesticCaptivePortal(service);
-                        PortalSystemHelper.setDomesticCaptivePortal(service, next);
+                        if (!PortalSystemHelper.hasWriteSecureSettings(appContext)) {
+                            notifyUser("缺少 WRITE_SECURE_SETTINGS 授权，请先通过 ADB 初始化", true);
+                            return;
+                        }
+                        boolean next = !PortalSystemHelper.isDomesticCaptivePortal(appContext);
+                        if (PortalSystemHelper.setDomesticCaptivePortal(appContext, next)) {
+                            if (fallbackCallback != null) {
+                                fallbackCallback.onStateChanged();
+                            }
+                        } else {
+                            notifyUser("切换联网校验失败", true);
+                        }
                         refreshDynamicState();
                     }
                 });
@@ -571,6 +723,10 @@ final class PortalQuickMenuOverlay {
         View lockCard = createActionCard(PsIconView.ICON_POWER, "立即息屏", null, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (!PortalHotkeyService.isServiceRunning()) {
+                    notifyUser("无障碍服务未连接，请先通过 ADB 初始化启用立即息屏", true);
+                    return;
+                }
                 dismissImmediate();
                 mainHandler.postDelayed(new Runnable() {
                     @Override
@@ -587,7 +743,7 @@ final class PortalQuickMenuOverlay {
             @Override
             public void onClick(View v) {
                 dismissImmediate();
-                PortalSystemHelper.launchStockHome(service);
+                PortalSystemHelper.launchStockHome(appContext);
             }
         });
         cards.addView(nativeCard, cardMargins());
@@ -650,9 +806,14 @@ final class PortalQuickMenuOverlay {
             @Override
             public void onProgressChanged(float fraction) {
                 if (isBrightness) {
+                    if (!PortalSystemHelper.hasWriteSettings(appContext)) {
+                        notifyPermissionThrottled("缺少 WRITE_SETTINGS 授权，暂无法调节系统亮度");
+                        updateBrightnessUi(PortalSystemHelper.getScreenBrightness(appContext));
+                        return;
+                    }
                     int value = PortalSystemHelper.MIN_BRIGHTNESS
                             + Math.round(fraction * (255 - PortalSystemHelper.MIN_BRIGHTNESS));
-                    PortalSystemHelper.setScreenBrightness(service, value);
+                    PortalSystemHelper.setScreenBrightness(appContext, value);
                     updateBrightnessUi(value);
                 } else {
                     int vol = Math.round(fraction * maxMusicVolume);
@@ -756,10 +917,10 @@ final class PortalQuickMenuOverlay {
             clockView.setText(clockFormat.format(new Date()));
         }
         if (wifiIconView != null) {
-            wifiIconView.setConnected(PortalSystemHelper.isWifiConnected(service));
+            wifiIconView.setConnected(PortalSystemHelper.isWifiConnected(appContext));
         }
-        int batteryPct = PortalSystemHelper.getBatteryPercent(service);
-        boolean charging = PortalSystemHelper.isBatteryCharging(service);
+        int batteryPct = PortalSystemHelper.getBatteryPercent(appContext);
+        boolean charging = PortalSystemHelper.isBatteryCharging(appContext);
         if (batteryTextView != null) {
             batteryTextView.setText(batteryPct >= 0 ? (batteryPct + "%") : "--%");
         }
@@ -767,7 +928,7 @@ final class PortalQuickMenuOverlay {
             batteryIconView.setBattery(batteryPct, charging);
         }
 
-        int brightness = PortalSystemHelper.getScreenBrightness(service);
+        int brightness = PortalSystemHelper.getScreenBrightness(appContext);
         updateBrightnessUi(brightness);
 
         int vol = 0;
@@ -781,30 +942,35 @@ final class PortalQuickMenuOverlay {
         updateVolumeUi(vol);
 
         if (consoleRow != null) {
-            boolean alreadyInConsole = service.getPackageName().equals(currentForegroundPackage);
+            boolean alreadyInConsole = embeddedHost != null
+                    || appContext.getPackageName().equals(currentForegroundPackage);
             consoleRow.setVisibility(alreadyInConsole ? View.GONE : View.VISIBLE);
         }
 
         if (wifiAdbValueView != null) {
-            boolean wifiAdb = PortalSystemHelper.isWifiAdbEnabled(service);
+            boolean wifiAdb = PortalSystemHelper.isWifiAdbEnabled(appContext);
             wifiAdbValueView.setText(wifiAdb ? "开" : "关");
             wifiAdbValueView.setTextColor(wifiAdb ? COLOR_ACCENT_GREEN : COLOR_TEXT_MUTED);
         }
         if (timeoutValueView != null) {
-            int timeoutMs = PortalSystemHelper.getScreenOffTimeoutMs(service);
+            int timeoutMs = PortalSystemHelper.getScreenOffTimeoutMs(appContext);
             timeoutValueView.setText(PortalSystemHelper.formatTimeout(timeoutMs));
         }
         if (captiveValueView != null) {
-            boolean domestic = PortalSystemHelper.isDomesticCaptivePortal(service);
+            boolean domestic = PortalSystemHelper.isDomesticCaptivePortal(appContext);
             captiveValueView.setText(domestic ? "国内" : "默认");
             captiveValueView.setTextColor(domestic ? COLOR_ACCENT_GREEN : COLOR_TEXT_MUTED);
         }
     }
 
     private void stepBrightness(int direction) {
-        int current = PortalSystemHelper.getScreenBrightness(service);
+        if (!PortalSystemHelper.hasWriteSettings(appContext)) {
+            notifyPermissionThrottled("缺少 WRITE_SETTINGS 授权，暂无法调节系统亮度");
+            return;
+        }
+        int current = PortalSystemHelper.getScreenBrightness(appContext);
         int next = current + direction * 18;
-        int applied = PortalSystemHelper.setScreenBrightness(service, next);
+        int applied = PortalSystemHelper.setScreenBrightness(appContext, next);
         updateBrightnessUi(applied);
     }
 
@@ -863,7 +1029,7 @@ final class PortalQuickMenuOverlay {
 
     private int dp(int value) {
         return Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, value, service.getResources().getDisplayMetrics()));
+                TypedValue.COMPLEX_UNIT_DIP, value, appContext.getResources().getDisplayMetrics()));
     }
 
     private final class EdgeSwipeTouchListener implements View.OnTouchListener {
