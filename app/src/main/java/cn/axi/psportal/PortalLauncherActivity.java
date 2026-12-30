@@ -180,6 +180,16 @@ public final class PortalLauncherActivity extends Activity {
         }
     };
 
+    private final PortalSystemHelper.UsbModeStateListener usbModeStateListener =
+            new PortalSystemHelper.UsbModeStateListener() {
+                @Override
+                public void onUsbModeStateChanged() {
+                    if (!isFinishing() && !isDestroyed()) {
+                        updateTopStatus();
+                    }
+                }
+            };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -203,6 +213,7 @@ public final class PortalLauncherActivity extends Activity {
     protected void onResume() {
         super.onResume();
         adbPortRediscoverAttempts = 0;
+        PortalSystemHelper.addUsbModeStateListener(usbModeStateListener);
         PortalHotkeyService.notifyForegroundPackage(getPackageName());
         PortalSystemHelper.restoreBootState(this, "activity_resume");
         refreshAll(false);
@@ -233,6 +244,7 @@ public final class PortalLauncherActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        PortalSystemHelper.removeUsbModeStateListener(usbModeStateListener);
         if (embeddedQuickMenu != null && embeddedQuickMenu.isVisible()) {
             embeddedQuickMenu.dismissImmediate();
         }
@@ -243,6 +255,7 @@ public final class PortalLauncherActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        PortalSystemHelper.removeUsbModeStateListener(usbModeStateListener);
         if (embeddedQuickMenu != null) {
             embeddedQuickMenu.destroy();
         }
@@ -458,6 +471,35 @@ public final class PortalLauncherActivity extends Activity {
         adbStatusView = new TextView(this);
         adbStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         adbStatusView.setPadding(dp(12), dp(5), dp(12), dp(5));
+        adbStatusView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!PortalSystemHelper.isUsbDeviceModeEnabled()
+                        || PortalSystemHelper.isUsbModeSwitching()) {
+                    return;
+                }
+                showBanner("正在切回手柄模式...", false);
+                PortalSystemHelper.setUsbDeviceModeAsync(
+                        PortalLauncherActivity.this,
+                        false,
+                        new PortalSystemHelper.UsbModeCallback() {
+                            @Override
+                            public void onComplete(
+                                    boolean ok,
+                                    boolean deviceMode,
+                                    boolean configured,
+                                    String message) {
+                                showBanner(message, !ok);
+                                updateTopStatus();
+                            }
+                        });
+                updateTopStatus();
+            }
+        });
+        adbStatusView.setClickable(false);
+        adbStatusView.setFocusable(false);
+        adbStatusView.setFocusableInTouchMode(false);
+        adbStatusView.setDefaultFocusHighlightEnabled(false);
         LinearLayout.LayoutParams adbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         adbLp.leftMargin = dp(14);
@@ -988,11 +1030,27 @@ public final class PortalLauncherActivity extends Activity {
         boolean wifiAdb = PortalSystemHelper.isWifiAdbEnabled(this);
         int effectiveTlsPort = getEffectiveTlsPort();
         int effectiveTcpPort = parsePort(PortalSystemHelper.getSystemProperty("service.adb.tcp.port"));
+        boolean usbSwitching = PortalSystemHelper.isUsbModeSwitching();
+        boolean usbDeviceMode = PortalSystemHelper.isUsbModeSwitchSupported()
+                && PortalSystemHelper.isUsbDeviceModeEnabled();
 
         String statusText;
         int badgeBg;
         int badgeText;
-        if (wifiAdb && effectiveTlsPort > 0 && ip != null) {
+        boolean allowTapSwitchBack = false;
+        if (usbSwitching) {
+            statusText = "USB 模式切换中...";
+            badgeBg = Color.parseColor("#1EFFFFFF");
+            badgeText = COLOR_TEXT_PRIMARY;
+        } else if (usbDeviceMode) {
+            boolean usbConfigured = PortalSystemHelper.isUsbDeviceConfigured();
+            statusText = usbConfigured
+                    ? "USB 有线ADB已连  •  点此切回手柄"
+                    : "USB 有线ADB  •  手柄暂断 · 点此切回";
+            badgeBg = Color.parseColor("#24F59E0B");
+            badgeText = Color.parseColor("#FCD34D");
+            allowTapSwitchBack = true;
+        } else if (wifiAdb && effectiveTlsPort > 0 && ip != null) {
             statusText = "无线ADB  " + ip + ":" + effectiveTlsPort
                     + (localAdbAuthorized ? "  •  已就绪" : "");
             badgeBg = Color.parseColor("#1834D399");
@@ -1017,6 +1075,7 @@ public final class PortalLauncherActivity extends Activity {
 
         adbStatusView.setText(statusText);
         adbStatusView.setTextColor(badgeText);
+        adbStatusView.setClickable(allowTapSwitchBack);
         adbStatusView.setBackground(LiquidGlassDrawable.floatingPill(badgeBg, dp(14)));
 
         String storage = PortalSystemHelper.getStorageText();

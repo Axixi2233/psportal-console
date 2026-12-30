@@ -113,10 +113,22 @@ final class PortalQuickMenuOverlay {
     private TextView volumeValueView;
 
     private View consoleRow;
+    private View usbModeRow;
     private TextView wifiNetValueView;
     private TextView wifiAdbValueView;
+    private TextView usbModeValueView;
     private TextView timeoutValueView;
     private TextView captiveValueView;
+
+    private final PortalSystemHelper.UsbModeStateListener usbModeStateListener =
+            new PortalSystemHelper.UsbModeStateListener() {
+                @Override
+                public void onUsbModeStateChanged() {
+                    if (panelVisible) {
+                        refreshDynamicState();
+                    }
+                }
+            };
 
     private int maxMusicVolume = 15;
 
@@ -353,6 +365,7 @@ final class PortalQuickMenuOverlay {
 
         mainHandler.removeCallbacks(refreshClockRunnable);
         mainHandler.postDelayed(refreshClockRunnable, 10_000L);
+        PortalSystemHelper.addUsbModeStateListener(usbModeStateListener);
     }
 
     private void dismissAnimated() {
@@ -377,6 +390,7 @@ final class PortalQuickMenuOverlay {
     }
 
     void dismissImmediate() {
+        PortalSystemHelper.removeUsbModeStateListener(usbModeStateListener);
         mainHandler.removeCallbacks(refreshClockRunnable);
         mainHandler.removeCallbacks(restorePanelFocusRunnable);
         focusTemporarilyReleased = false;
@@ -686,6 +700,47 @@ final class PortalQuickMenuOverlay {
         wifiAdbValueView = (TextView) wifiAdbCard.getTag();
         cards.addView(wifiAdbCard, cardMargins());
 
+        // Card 4b: USB-C mode toggle (DualSense host mode <-> USB-C wired ADB peripheral mode)
+        LinearLayout usbModeCard = createActionCardWithValue(
+                PsIconView.ICON_USB,
+                "USB 模式",
+                COLOR_TEXT_MUTED,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (PortalSystemHelper.isUsbModeSwitching()) {
+                            notifyUser("USB 模式正在切换中，请稍候", false);
+                            return;
+                        }
+                        final boolean nextDeviceMode = !PortalSystemHelper.isUsbDeviceModeEnabled();
+                        notifyUser(nextDeviceMode
+                                ? "正在切至 USB 有线 ADB（内置手柄将暂断）..."
+                                : "正在切回手柄模式...", false);
+                        PortalSystemHelper.setUsbDeviceModeAsync(
+                                appContext,
+                                nextDeviceMode,
+                                new PortalSystemHelper.UsbModeCallback() {
+                                    @Override
+                                    public void onComplete(
+                                            boolean ok,
+                                            boolean deviceMode,
+                                            boolean configured,
+                                            String message) {
+                                        notifyUser(message, !ok);
+                                        if (fallbackCallback != null) {
+                                            fallbackCallback.onStateChanged();
+                                        }
+                                        refreshDynamicState();
+                                    }
+                                });
+                        refreshDynamicState();
+                    }
+                });
+        usbModeRow = usbModeCard;
+        usbModeValueView = (TextView) usbModeCard.getTag();
+        usbModeRow.setVisibility(PortalSystemHelper.isUsbModeSwitchSupported() ? View.VISIBLE : View.GONE);
+        cards.addView(usbModeCard, cardMargins());
+
         // Card 5: Screen timeout toggle
         LinearLayout timeoutCard = createActionCardWithValue(
                 PsIconView.ICON_CLOCK,
@@ -977,6 +1032,23 @@ final class PortalQuickMenuOverlay {
             boolean wifiAdb = PortalSystemHelper.isWifiAdbEnabled(appContext);
             wifiAdbValueView.setText(wifiAdb ? "开" : "关");
             wifiAdbValueView.setTextColor(wifiAdb ? COLOR_ACCENT_GREEN : COLOR_TEXT_MUTED);
+        }
+        if (usbModeRow != null && usbModeValueView != null) {
+            boolean supported = PortalSystemHelper.isUsbModeSwitchSupported();
+            usbModeRow.setVisibility(supported ? View.VISIBLE : View.GONE);
+            if (supported) {
+                if (PortalSystemHelper.isUsbModeSwitching()) {
+                    usbModeValueView.setText("切换中...");
+                    usbModeValueView.setTextColor(COLOR_ACCENT_BLUE);
+                } else if (PortalSystemHelper.isUsbDeviceModeEnabled()) {
+                    boolean configured = PortalSystemHelper.isUsbDeviceConfigured();
+                    usbModeValueView.setText(configured ? "已连PC" : "有线ADB");
+                    usbModeValueView.setTextColor(COLOR_ACCENT_GREEN);
+                } else {
+                    usbModeValueView.setText("手柄");
+                    usbModeValueView.setTextColor(COLOR_TEXT_MUTED);
+                }
+            }
         }
         if (timeoutValueView != null) {
             int timeoutMs = PortalSystemHelper.getScreenOffTimeoutMs(appContext);
@@ -1343,6 +1415,7 @@ final class PortalQuickMenuOverlay {
         static final int ICON_PLUS = 15;
         static final int ICON_WIFI = 16;
         static final int ICON_LOCK = 17;
+        static final int ICON_USB = 18;
 
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1565,6 +1638,38 @@ final class PortalQuickMenuOverlay {
                     float sr = s * 0.18f;
                     rect.set(cx - sr, top - sr * 1.45f, cx + sr, top + sr * 0.55f);
                     canvas.drawArc(rect, 180f, 180f, false, strokePaint);
+                    break;
+                }
+                case ICON_USB: {
+                    // Clean monochrome USB trident icon matching PS Portal thin-stroke icon style
+                    float topY = cy - s * 0.38f;
+                    float botY = cy + s * 0.32f;
+                    canvas.drawLine(cx, botY, cx, topY, strokePaint);
+                    // Top arrowhead
+                    canvas.drawLine(cx - s * 0.12f, topY + s * 0.13f, cx, topY, strokePaint);
+                    canvas.drawLine(cx + s * 0.12f, topY + s * 0.13f, cx, topY, strokePaint);
+                    // Bottom origin circle
+                    canvas.drawCircle(cx, botY, s * 0.085f, fillPaint);
+                    // Left branch ending in circle
+                    float lx = cx - s * 0.25f;
+                    float ly = cy - s * 0.07f;
+                    path.reset();
+                    path.moveTo(cx, cy + s * 0.12f);
+                    path.lineTo(lx, cy + s * 0.02f);
+                    path.lineTo(lx, ly);
+                    canvas.drawPath(path, strokePaint);
+                    canvas.drawCircle(lx, ly - s * 0.02f, s * 0.065f, fillPaint);
+                    // Right branch ending in small square
+                    float rx = cx + s * 0.25f;
+                    float ry = cy - s * 0.13f;
+                    path.reset();
+                    path.moveTo(cx, cy + s * 0.04f);
+                    path.lineTo(rx, cy - s * 0.05f);
+                    path.lineTo(rx, ry);
+                    canvas.drawPath(path, strokePaint);
+                    float sq = s * 0.065f;
+                    rect.set(rx - sq, ry - sq, rx + sq, ry + sq);
+                    canvas.drawRoundRect(rect, sq * 0.3f, sq * 0.3f, fillPaint);
                     break;
                 }
                 default:

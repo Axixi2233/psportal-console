@@ -31,7 +31,11 @@ import android.provider.Settings;
 import android.util.Log;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.text.Collator;
 import java.util.Locale;
 import java.net.Inet4Address;
@@ -46,6 +50,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * System, app-listing, background process stopping, and wireless ADB helpers for PS Portal.
@@ -60,8 +67,26 @@ final class PortalSystemHelper {
     private static final long A11Y_REBIND_TOGGLE_GAP_MS = 250L;
     private static final long A11Y_REBIND_COOLDOWN_MS = 10_000L;
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final ExecutorService USB_MODE_EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final CopyOnWriteArrayList<UsbModeStateListener> USB_MODE_LISTENERS =
+            new CopyOnWriteArrayList<>();
+    private static final String USB_HUB_POWER_CTRL_PATH =
+            "/sys/devices/platform/soc/soc:qcom,usb-hub-data/hubPowerCtrl";
+    private static final String USB_HUB_ALL_POWER_CTRL_PATH =
+            "/sys/devices/platform/soc/soc:qcom,usb-hub-data/hubAllPowerCtrl";
+    private static final String USB_UDC_STATE_PATH =
+            "/sys/class/udc/4e00000.dwc3/state";
+    private static volatile boolean sUsbModeSwitching;
     private static long sLastA11yRebindMs;
     private static Runnable sPendingRebindCheck;
+
+    interface UsbModeCallback {
+        void onComplete(boolean ok, boolean deviceMode, boolean configured, String message);
+    }
+
+    interface UsbModeStateListener {
+        void onUsbModeStateChanged();
+    }
 
     static final int[] TIMEOUT_OPTIONS_MS = {
             60_000,
@@ -357,6 +382,226 @@ final class PortalSystemHelper {
             }
         }
         Log.i(TAG, "restoreBootState(" + reason + ") a11yOk=" + a11yOk);
+    }
+
+    static void addUsbModeStateListener(UsbModeStateListener listener) {
+        if (listener != null) {
+            USB_MODE_LISTENERS.addIfAbsent(listener);
+        }
+    }
+
+    static void removeUsbModeStateListener(UsbModeStateListener listener) {
+        if (listener != null) {
+            USB_MODE_LISTENERS.remove(listener);
+        }
+    }
+
+    private static void notifyUsbModeStateListeners() {
+        MAIN_HANDLER.post(new Runnable() {
+            @Override
+            public void run() {
+                for (UsbModeStateListener listener : USB_MODE_LISTENERS) {
+                    try {
+                        listener.onUsbModeStateChanged();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        });
+    }
+
+    static boolean isUsbModeSwitchSupported() {
+        return new File(USB_HUB_POWER_CTRL_PATH).exists();
+    }
+
+    static boolean isUsbModeSwitching() {
+        return sUsbModeSwitching;
+    }
+
+    static boolean isUsbDeviceModeEnabled() {
+        return "1".equals(readSysfsTrimmed(USB_HUB_POWER_CTRL_PATH));
+    }
+
+    static boolean isUsbDeviceConfigured() {
+        return "configured".equalsIgnoreCase(readSysfsTrimmed(USB_UDC_STATE_PATH));
+    }
+
+    private static String readSysfsTrimmed(String path) {
+        File file = new File(path);
+        if (!file.exists()) {
+            return "";
+        }
+        try (FileInputStream fis = new FileInputStream(file)) {
+            byte[] buf = new byte[64];
+            int n = fis.read(buf);
+            if (n <= 0) {
+                return "";
+            }
+            return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+        } catch (IOException | SecurityException e) {
+            return "";
+        }
+    }
+
+    private static boolean writeSysfsDirect(String path, String value) {
+        try (FileOutputStream fos = new FileOutputStream(path)) {
+            fos.write((value + "\n").getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            return true;
+        } catch (IOException | SecurityException e) {
+            Log.w(TAG, "Direct sysfs write failed for " + path + "=" + value + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static int parseSystemPortProp(String key) {
+        String raw = getSystemProperty(key);
+        if (raw.isEmpty()) {
+            return -1;
+        }
+        try {
+            int port = Integer.parseInt(raw);
+            return (port > 0 && port <= 65535) ? port : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /**
+     * Switches PS Portal's internal USB mux between default DualSense host mode (hubPowerCtrl=0)
+     * and USB-C wired ADB peripheral mode (hubPowerCtrl=1, pure ADB without stock broken MTP).
+     * Volatile GPIO state only — a reboot always restores default DualSense mode.
+     */
+    static void setUsbDeviceModeAsync(
+            final Context context,
+            final boolean enableDeviceMode,
+            final UsbModeCallback callback) {
+        if (!isUsbModeSwitchSupported()) {
+            if (callback != null) {
+                MAIN_HANDLER.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        callback.onComplete(false, false, false, "当前设备不支持 USB-C 模式切换");
+                    }
+                });
+            }
+            return;
+        }
+        if (sUsbModeSwitching) {
+            if (callback != null) {
+                MAIN_HANDLER.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        callback.onComplete(false, isUsbDeviceModeEnabled(), isUsbDeviceConfigured(),
+                                "USB 模式正在切换中，请稍候");
+                    }
+                });
+            }
+            return;
+        }
+
+        final Context appCtx = context.getApplicationContext();
+        sUsbModeSwitching = true;
+        notifyUsbModeStateListeners();
+
+        USB_MODE_EXECUTOR.execute(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                boolean actualMode = isUsbDeviceModeEnabled();
+                boolean configured = false;
+                String message;
+                try {
+                    int tlsPort = parseSystemPortProp("service.adb.tls.port");
+                    if (enableDeviceMode) {
+                        // Ensure adbd stays up so USB FunctionFS (/dev/usb-ffs/adb) binds cleanly.
+                        if (hasWriteSecureSettings(appCtx) && !isAdbEnabled(appCtx)) {
+                            setAdbEnabled(appCtx, true);
+                        }
+                        boolean wroteAllOff = writeSysfsDirect(USB_HUB_ALL_POWER_CTRL_PATH, "0");
+                        sleepQuietly(350L);
+                        boolean wrotePowerOn = writeSysfsDirect(USB_HUB_POWER_CTRL_PATH, "1");
+                        if (!wroteAllOff || !wrotePowerOn) {
+                            String cmd = "echo 0 > " + USB_HUB_ALL_POWER_CTRL_PATH
+                                    + "; sleep 0.35; echo 1 > " + USB_HUB_POWER_CTRL_PATH;
+                            LocalAdbClient.runShellBestEffort(appCtx, tlsPort, cmd, 5000);
+                        }
+                        actualMode = isUsbDeviceModeEnabled();
+                        if (!actualMode) {
+                            message = "切换 USB 有线 ADB 失败（权限受限，请确认已通过引导）";
+                        } else {
+                            // extcon-hub-gpio waits ~2.5s before asserting EXTCON_USB=1.
+                            sleepQuietly(3000L);
+                            // Force pure ADB gadget (clears any stale MTP composite that breaks wired ADB).
+                            LocalAdbClient.runShellBestEffort(appCtx, tlsPort, "svc usb setFunctions", 4000);
+                            sleepQuietly(900L);
+                            actualMode = isUsbDeviceModeEnabled();
+                            configured = isUsbDeviceConfigured();
+                            ok = actualMode;
+                            if (configured) {
+                                message = "已切至 USB 有线 ADB 模式（已连电脑，内置手柄暂断）";
+                            } else {
+                                message = "已切至 USB 有线 ADB 模式（用数据线连电脑，内置手柄暂断）";
+                            }
+                        }
+                    } else {
+                        boolean wrotePowerOff = writeSysfsDirect(USB_HUB_POWER_CTRL_PATH, "0");
+                        sleepQuietly(600L);
+                        boolean wroteAllOn = writeSysfsDirect(USB_HUB_ALL_POWER_CTRL_PATH, "1");
+                        if (!wrotePowerOff || !wroteAllOn) {
+                            String cmd = "echo 0 > " + USB_HUB_POWER_CTRL_PATH
+                                    + "; sleep 0.6; echo 1 > " + USB_HUB_ALL_POWER_CTRL_PATH;
+                            LocalAdbClient.runShellBestEffort(appCtx, tlsPort, cmd, 5000);
+                        }
+                        sleepQuietly(1500L);
+                        actualMode = isUsbDeviceModeEnabled();
+                        configured = isUsbDeviceConfigured();
+                        ok = !actualMode;
+                        message = ok
+                                ? "已切回手柄模式，内置 DualSense 正在恢复"
+                                : "切回手柄模式失败，请重试或重启设备";
+                    }
+                    Log.i(TAG, "setUsbDeviceMode(" + enableDeviceMode + ") ok=" + ok
+                            + " actualMode=" + actualMode + " configured=" + configured);
+                } catch (Throwable t) {
+                    Log.w(TAG, "setUsbDeviceMode failed", t);
+                    actualMode = isUsbDeviceModeEnabled();
+                    configured = isUsbDeviceConfigured();
+                    message = "切换 USB 模式异常：" + t.getMessage();
+                } finally {
+                    sUsbModeSwitching = false;
+                    notifyUsbModeStateListeners();
+                }
+
+                final boolean finalOk = ok;
+                final boolean finalMode = actualMode;
+                final boolean finalConfigured = configured;
+                final String finalMsg = message;
+                MAIN_HANDLER.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (callback != null) {
+                            callback.onComplete(finalOk, finalMode, finalConfigured, finalMsg);
+                        }
+                    }
+                });
+                // Follow-up refresh once PC USB enumeration or DualSense re-enumeration finishes.
+                MAIN_HANDLER.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        notifyUsbModeStateListeners();
+                    }
+                }, 2600L);
+            }
+        });
     }
 
     static boolean isDomesticCaptivePortal(Context context) {
