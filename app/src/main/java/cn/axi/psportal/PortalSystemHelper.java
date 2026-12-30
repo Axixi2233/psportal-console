@@ -124,6 +124,48 @@ final class PortalSystemHelper {
         return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
     }
 
+    static boolean isAdbEnabled(Context context) {
+        return Settings.Global.getInt(context.getContentResolver(), Settings.Global.ADB_ENABLED, 0) == 1;
+    }
+
+    static boolean setAdbEnabled(Context context, boolean enabled) {
+        if (!hasWriteSecureSettings(context)) {
+            return false;
+        }
+        try {
+            boolean ok = Settings.Global.putInt(
+                    context.getContentResolver(),
+                    Settings.Global.ADB_ENABLED,
+                    enabled ? 1 : 0);
+            Log.i(TAG, "Set adb_enabled=" + (enabled ? 1 : 0) + " ok=" + ok);
+            return ok;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Failed to update adb_enabled", e);
+            return false;
+        }
+    }
+
+    /**
+     * Ensures `adbd` stays alive across Wi-Fi switches and disconnections (e.g. after unplugging ESP32).
+     * `adb_wifi_enabled` is automatically cleared by Android whenever Wi-Fi drops, which stops `adbd`
+     * unless `adb_enabled=1` is also set.
+     */
+    static boolean ensureLocalAdbDaemonEnabled(Context context) {
+        if (!hasWriteSecureSettings(context)) {
+            return false;
+        }
+        boolean changed = false;
+        if (!isAdbEnabled(context)) {
+            changed |= setAdbEnabled(context, true);
+        }
+        if (PortalPrefs.isAutoWifiAdbEnabled(context)
+                && isWifiConnected(context)
+                && !isWifiAdbEnabled(context)) {
+            changed |= setWifiAdbEnabled(context, true);
+        }
+        return changed;
+    }
+
     static boolean isWifiAdbEnabled(Context context) {
         return Settings.Global.getInt(context.getContentResolver(), "adb_wifi_enabled", 0) == 1;
     }
@@ -304,12 +346,15 @@ final class PortalSystemHelper {
             Log.i(TAG, "Restored screen_off_timeout=" + preferredTimeout + " (" + reason + ")");
         }
 
-        if (PortalPrefs.isAutoWifiAdbEnabled(context)
-                && hasWriteSecureSettings(context)
-                && isWifiConnected(context)
-                && !isWifiAdbEnabled(context)) {
-            setWifiAdbEnabled(context, true);
-            Log.i(TAG, "Restored adb_wifi_enabled=1 (" + reason + ")");
+        if (PortalPrefs.isAutoWifiAdbEnabled(context) && hasWriteSecureSettings(context)) {
+            if (!isAdbEnabled(context)) {
+                setAdbEnabled(context, true);
+                Log.i(TAG, "Restored adb_enabled=1 (" + reason + ")");
+            }
+            if (isWifiConnected(context) && !isWifiAdbEnabled(context)) {
+                setWifiAdbEnabled(context, true);
+                Log.i(TAG, "Restored adb_wifi_enabled=1 (" + reason + ")");
+            }
         }
         Log.i(TAG, "restoreBootState(" + reason + ") a11yOk=" + a11yOk);
     }

@@ -62,6 +62,7 @@ final class PortalQuickMenuOverlay {
     interface FallbackCallback {
         void onNotice(String message, boolean isError);
         void onStateChanged();
+        void onOpenWifiManager();
     }
 
     private final Context appContext;
@@ -112,6 +113,7 @@ final class PortalQuickMenuOverlay {
     private TextView volumeValueView;
 
     private View consoleRow;
+    private TextView wifiNetValueView;
     private TextView wifiAdbValueView;
     private TextView timeoutValueView;
     private TextView captiveValueView;
@@ -638,6 +640,25 @@ final class PortalQuickMenuOverlay {
         });
         cards.addView(consoleRow, cardMargins());
 
+        // Card 3b: Wi-Fi network switcher (works even on signed-out PS Portal without Sony Settings)
+        LinearLayout wifiNetCard = createActionCardWithValue(
+                PsIconView.ICON_WIFI,
+                "Wi-Fi 网络",
+                COLOR_ACCENT_GREEN,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        dismissImmediate();
+                        if (fallbackCallback != null) {
+                            fallbackCallback.onOpenWifiManager();
+                        } else if (service != null) {
+                            service.openWifiManager();
+                        }
+                    }
+                });
+        wifiNetValueView = (TextView) wifiNetCard.getTag();
+        cards.addView(wifiNetCard, cardMargins());
+
         // Card 4: Wireless ADB toggle
         LinearLayout wifiAdbCard = createActionCardWithValue(
                 PsIconView.ICON_ADB,
@@ -947,6 +968,11 @@ final class PortalQuickMenuOverlay {
             consoleRow.setVisibility(alreadyInConsole ? View.GONE : View.VISIBLE);
         }
 
+        if (wifiNetValueView != null) {
+            boolean wifiOn = PortalSystemHelper.isWifiConnected(appContext);
+            wifiNetValueView.setText(wifiOn ? "已连接" : "未连接");
+            wifiNetValueView.setTextColor(wifiOn ? COLOR_ACCENT_GREEN : COLOR_TEXT_MUTED);
+        }
         if (wifiAdbValueView != null) {
             boolean wifiAdb = PortalSystemHelper.isWifiAdbEnabled(appContext);
             wifiAdbValueView.setText(wifiAdb ? "开" : "关");
@@ -1315,6 +1341,8 @@ final class PortalQuickMenuOverlay {
         static final int ICON_TRASH = 13;
         static final int ICON_SORT = 14;
         static final int ICON_PLUS = 15;
+        static final int ICON_WIFI = 16;
+        static final int ICON_LOCK = 17;
 
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1516,6 +1544,27 @@ final class PortalQuickMenuOverlay {
                     float arm = s * 0.30f;
                     canvas.drawLine(cx - arm, cy, cx + arm, cy, strokePaint);
                     canvas.drawLine(cx, cy - arm, cx, cy + arm, strokePaint);
+                    break;
+                }
+                case ICON_WIFI: {
+                    float baseY = cy + s * 0.28f;
+                    float[] radii = { s * 0.44f, s * 0.29f, s * 0.15f };
+                    for (float r : radii) {
+                        rect.set(cx - r, baseY - r, cx + r, baseY + r);
+                        canvas.drawArc(rect, 225f, 90f, false, strokePaint);
+                    }
+                    canvas.drawCircle(cx, baseY, sw * 0.65f, fillPaint);
+                    break;
+                }
+                case ICON_LOCK: {
+                    float bw = s * 0.56f;
+                    float bh = s * 0.42f;
+                    float top = cy - s * 0.04f;
+                    rect.set(cx - bw * 0.5f, top, cx + bw * 0.5f, top + bh);
+                    canvas.drawRoundRect(rect, s * 0.09f, s * 0.09f, strokePaint);
+                    float sr = s * 0.18f;
+                    rect.set(cx - sr, top - sr * 1.45f, cx + sr, top + sr * 0.55f);
+                    canvas.drawArc(rect, 180f, 180f, false, strokePaint);
                     break;
                 }
                 default:

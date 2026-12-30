@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import javax.crypto.Cipher;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -49,8 +50,15 @@ final class LocalAdbClient {
     private static final int A_WRTE = 0x45545257;
 
     private static final int ADB_AUTH_TOKEN = 1;
+    private static final int ADB_AUTH_SIGNATURE = 2;
     private static final int ADB_AUTH_PUBLICKEY = 3;
     private static final int STLS_VERSION = 0x01000000;
+
+    // Standard DER DigestInfo prefix for SHA-1 used by Android ADB RSA token authentication.
+    private static final byte[] SHA1_DIGEST_INFO_PREFIX = {
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
+            0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14
+    };
 
     private static final int ADB_VERSION = 0x01000001;
     private static final int ADB_MAXDATA = 256 * 1024;
@@ -135,21 +143,102 @@ final class LocalAdbClient {
     }
 
     static ShellResult runShellViaTls(Context context, int tlsPort, String shellCommand) {
-        if (tlsPort <= 0) {
+        return runShellOnPort(context, tlsPort, shellCommand, READ_TIMEOUT_MS);
+    }
+
+    /**
+     * Runs a shell command over loopback ADB, preferring Android 13 ADB-TLS when available
+     * and falling back to loopback ADB-TCP (e.g. 127.0.0.1:5555) using our stored RSA key so
+     * Wi-Fi management still works even when Wi-Fi is switching or temporarily disconnected.
+     * If `adbd` was stopped by Android during a Wi-Fi transition, automatically re-enables
+     * `adb_enabled=1` (and `adb_wifi_enabled=1` when on Wi-Fi) and retries once ready.
+     */
+    static ShellResult runShellBestEffort(Context context, int tlsPort, String shellCommand, int readTimeoutMs) {
+        ShellResult tlsRes = null;
+        if (tlsPort > 0) {
+            tlsRes = runShellOnPort(context, tlsPort, shellCommand, readTimeoutMs);
+            if (tlsRes.ok) {
+                return tlsRes;
+            }
+        }
+        int tcpPort = parseTcpPort(PortalSystemHelper.getSystemProperty("service.adb.tcp.port"));
+        if (tcpPort > 0 && tcpPort != tlsPort) {
+            ShellResult tcpRes = runShellOnPort(context, tcpPort, shellCommand, readTimeoutMs);
+            if (tcpRes.ok) {
+                return tcpRes;
+            }
+            // Self-heal: if adbd was stopped mid-Wi-Fi-switch, re-enable it and wait briefly for tcp:5555.
+            if (PortalSystemHelper.hasWriteSecureSettings(context)) {
+                PortalSystemHelper.ensureLocalAdbDaemonEnabled(context);
+                if (waitForLoopbackPort(tcpPort, 1500)) {
+                    ShellResult retryRes = runShellOnPort(context, tcpPort, shellCommand, readTimeoutMs);
+                    if (retryRes.ok) {
+                        return retryRes;
+                    }
+                    return retryRes;
+                }
+            }
+            return tlsRes != null ? tlsRes : tcpRes;
+        }
+        return tlsRes != null ? tlsRes : new ShellResult(false, "", "本地无线 ADB 端口未就绪");
+    }
+
+    private static boolean waitForLoopbackPort(int port, int maxWaitMs) {
+        long deadline = android.os.SystemClock.uptimeMillis() + maxWaitMs;
+        while (android.os.SystemClock.uptimeMillis() < deadline) {
+            try (Socket probe = new Socket()) {
+                probe.connect(new InetSocketAddress("127.0.0.1", port), 200);
+                return true;
+            } catch (IOException ignored) {
+                try {
+                    Thread.sleep(120L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int parseTcpPort(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return -1;
+        }
+        try {
+            int p = Integer.parseInt(raw.trim());
+            return (p > 0 && p <= 65535) ? p : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private static byte[] signAdbToken(PrivateKey privateKey, byte[] token) throws Exception {
+        byte[] digestInfo = new byte[SHA1_DIGEST_INFO_PREFIX.length + token.length];
+        System.arraycopy(SHA1_DIGEST_INFO_PREFIX, 0, digestInfo, 0, SHA1_DIGEST_INFO_PREFIX.length);
+        System.arraycopy(token, 0, digestInfo, SHA1_DIGEST_INFO_PREFIX.length, token.length);
+        Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        cipher.init(Cipher.ENCRYPT_MODE, privateKey);
+        return cipher.doFinal(digestInfo);
+    }
+
+    private static ShellResult runShellOnPort(Context context, int port, String shellCommand, int readTimeoutMs) {
+        if (port <= 0) {
             return new ShellResult(false, "", "无线 ADB 端口未就绪");
         }
+        int timeout = Math.max(READ_TIMEOUT_MS, readTimeoutMs);
         try {
             LocalAdbKeyStore ks = LocalAdbKeyStore.loadOrCreate(context);
             SSLContext sslContext = buildSslContext(ks);
 
             try (Socket raw = new Socket()) {
-                raw.connect(new InetSocketAddress("127.0.0.1", tlsPort), CONNECT_TIMEOUT_MS);
-                raw.setSoTimeout(READ_TIMEOUT_MS);
+                raw.connect(new InetSocketAddress("127.0.0.1", port), CONNECT_TIMEOUT_MS);
+                raw.setSoTimeout(timeout);
 
                 OutputStream plainOut = raw.getOutputStream();
                 DataInputStream plainIn = new DataInputStream(raw.getInputStream());
 
-                // 1. Plain TCP CNXN -> expect STLS upgrade from adbd
+                // 1. Plain TCP CNXN -> handle STLS (wireless debugging), AUTH (TCP 5555), or direct CNXN
                 writePacket(plainOut, A_CNXN, ADB_VERSION, ADB_MAXDATA, "host::\0".getBytes(StandardCharsets.UTF_8));
                 AdbPacket firstReply = readPacket(plainIn);
 
@@ -159,8 +248,8 @@ final class LocalAdbClient {
                 if (firstReply.cmd == A_STLS) {
                     writePacket(plainOut, A_STLS, STLS_VERSION, 0, null);
                     ssl = (SSLSocket) sslContext.getSocketFactory()
-                            .createSocket(raw, "127.0.0.1", tlsPort, true);
-                    ssl.setSoTimeout(READ_TIMEOUT_MS);
+                            .createSocket(raw, "127.0.0.1", port, true);
+                    ssl.setSoTimeout(timeout);
                     ssl.startHandshake();
                     out = ssl.getOutputStream();
                     in = new DataInputStream(ssl.getInputStream());
@@ -168,6 +257,15 @@ final class LocalAdbClient {
                     if (tlsCnxn.cmd != A_CNXN) {
                         return new ShellResult(false, "", "TLS 握手后未收到 CNXN (cmd=0x" + Integer.toHexString(tlsCnxn.cmd) + ")");
                     }
+                } else if (firstReply.cmd == A_AUTH && firstReply.arg0 == ADB_AUTH_TOKEN) {
+                    byte[] sig = signAdbToken(ks.privateKey, firstReply.data);
+                    writePacket(plainOut, A_AUTH, ADB_AUTH_SIGNATURE, 0, sig);
+                    AdbPacket authReply = readPacket(plainIn);
+                    if (authReply.cmd != A_CNXN) {
+                        return new ShellResult(false, "", "本地 TCP ADB 密钥未授权 (cmd=0x" + Integer.toHexString(authReply.cmd) + ")");
+                    }
+                    out = plainOut;
+                    in = plainIn;
                 } else if (firstReply.cmd == A_CNXN) {
                     out = plainOut;
                     in = plainIn;
@@ -217,13 +315,13 @@ final class LocalAdbClient {
                 return new ShellResult(true, captured.toString("UTF-8"), null);
             }
         } catch (Exception e) {
-            Log.w(TAG, "Local ADB-TLS command failed (port=" + tlsPort + ")", e);
+            Log.w(TAG, "Local ADB command failed (port=" + port + ")", e);
             return new ShellResult(false, "", e.getMessage());
         }
     }
 
     static Set<String> queryRunningPackages(Context context, int tlsPort) {
-        ShellResult res = runShellViaTls(context, tlsPort, "ps -A -o NAME");
+        ShellResult res = runShellBestEffort(context, tlsPort, "ps -A -o NAME", READ_TIMEOUT_MS);
         if (!res.ok) {
             return null;
         }
@@ -247,7 +345,7 @@ final class LocalAdbClient {
         if (!isSafePackageName(packageName)) {
             return new ShellResult(false, "", "非法包名");
         }
-        return runShellViaTls(context, tlsPort, "am force-stop " + packageName);
+        return runShellBestEffort(context, tlsPort, "am force-stop " + packageName, READ_TIMEOUT_MS);
     }
 
     static ShellResult uninstallPackage(Context context, int tlsPort, String packageName) {
@@ -257,7 +355,7 @@ final class LocalAdbClient {
         if (packageName.equals(context.getPackageName())) {
             return new ShellResult(false, "", "不能卸载控制台自身");
         }
-        return runShellViaTls(context, tlsPort, "pm uninstall " + packageName);
+        return runShellBestEffort(context, tlsPort, "pm uninstall " + packageName, READ_TIMEOUT_MS);
     }
 
     /**

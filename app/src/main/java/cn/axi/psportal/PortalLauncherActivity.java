@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
@@ -22,7 +23,11 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.view.ViewParent;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -51,6 +56,7 @@ public final class PortalLauncherActivity extends Activity {
     private static final String TAG = "PortalConsole";
     private static final String ADB_TLS_SERVICE_TYPE = "_adb-tls-connect._tcp.";
     private static final String EXTRA_TRIGGER_TCP_PAIR = "trigger_tcp_pair";
+    static final String EXTRA_OPEN_WIFI_MODAL = "open_wifi_modal";
     private static final long DOUBLE_BACK_MS = 2000L;
     private static final long STATUS_CLOCK_INTERVAL_MS = 15_000L;
 
@@ -71,6 +77,7 @@ public final class PortalLauncherActivity extends Activity {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService adbExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService wifiExecutor = Executors.newSingleThreadExecutor();
     private final SimpleDateFormat clockFormat = new SimpleDateFormat("HH:mm", Locale.getDefault());
 
     private List<PortalSystemHelper.AppEntry> allUserApps = new ArrayList<>();
@@ -103,6 +110,28 @@ public final class PortalLauncherActivity extends Activity {
     private TextView installStatusView;
     private TextView installCloseBtn;
     private PortalApkWebServer apkWebServer;
+    private FrameLayout wifiOverlay;
+    private LinearLayout wifiDialogCard;
+    private LinearLayout wifiListPanel;
+    private LinearLayout wifiPasswordPanel;
+    private TextView wifiSummaryView;
+    private TextView wifiStatusView;
+    private TextView wifiScanBtn;
+    private TextView wifiCloseBtn;
+    private LinearLayout wifiListContainer;
+    private TextView wifiPwdTitleView;
+    private TextView wifiPwdSubView;
+    private EditText wifiPwdInput;
+    private TextView wifiPwdToggleBtn;
+    private TextView wifiPwdBackBtn;
+    private TextView wifiPwdConnectBtn;
+    private PortalWifiCli.WifiEntry pendingWifiEntry;
+    private boolean wifiPasswordVisible;
+    private boolean wifiScanning;
+    private boolean wifiActionPending;
+    private boolean wifiPendingAutoScan;
+    private String wifiConnectingTargetSsid;
+    private int wifiPollRemaining;
     private FrameLayout quickMenuHost;
     private PortalQuickMenuOverlay embeddedQuickMenu;
 
@@ -144,6 +173,13 @@ public final class PortalLauncherActivity extends Activity {
         }
     };
 
+    private final Runnable wifiPollConnectRunnable = new Runnable() {
+        @Override
+        public void run() {
+            pollWifiConnectProgress();
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -151,6 +187,7 @@ public final class PortalLauncherActivity extends Activity {
         nsdManager = (NsdManager) getSystemService(NSD_SERVICE);
         setContentView(buildRootView());
         initLocalAdbKeyAsync(getIntent());
+        handleOpenWifiExtra(getIntent());
     }
 
     @Override
@@ -159,6 +196,7 @@ public final class PortalLauncherActivity extends Activity {
         setIntent(intent);
         initLocalAdbKeyAsync(intent);
         refreshAll(false);
+        handleOpenWifiExtra(intent);
     }
 
     @Override
@@ -212,6 +250,7 @@ public final class PortalLauncherActivity extends Activity {
         stopNsdDiscovery();
         mainHandler.removeCallbacksAndMessages(null);
         adbExecutor.shutdownNow();
+        wifiExecutor.shutdownNow();
         super.onDestroy();
     }
 
@@ -230,7 +269,8 @@ public final class PortalLauncherActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
-        if (ev != null && !isUninstallModalVisible() && !isInstallModalVisible() && !isEmbeddedQuickMenuVisible()) {
+        if (ev != null && !isUninstallModalVisible() && !isInstallModalVisible()
+                && !isWifiModalVisible() && !isEmbeddedQuickMenuVisible()) {
             int action = ev.getActionMasked();
             if (action == android.view.MotionEvent.ACTION_DOWN) {
                 int screenW = getResources().getDisplayMetrics().widthPixels;
@@ -265,6 +305,35 @@ public final class PortalLauncherActivity extends Activity {
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
+            if (isWifiModalVisible()) {
+                if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
+                    if (isWifiPasswordPanelVisible()) {
+                        showWifiListPanel(true);
+                    } else {
+                        hideWifiModal();
+                    }
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN
+                        || code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    View focused = getCurrentFocus();
+                    if (focused == null || !isViewDescendant(focused, wifiOverlay)) {
+                        requestDefaultWifiFocus();
+                        return true;
+                    }
+                    if (focused == wifiPwdInput && (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                        return super.dispatchKeyEvent(event);
+                    }
+                    int dir = code == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP
+                            : (code == KeyEvent.KEYCODE_DPAD_DOWN ? View.FOCUS_DOWN
+                            : (code == KeyEvent.KEYCODE_DPAD_LEFT ? View.FOCUS_LEFT : View.FOCUS_RIGHT));
+                    View next = focused.focusSearch(dir);
+                    if (next == null || !isViewDescendant(next, wifiOverlay)) {
+                        return true;
+                    }
+                }
+                return super.dispatchKeyEvent(event);
+            }
             if (isInstallModalVisible()) {
                 if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
                     hideInstallModal();
@@ -405,12 +474,29 @@ public final class PortalLauncherActivity extends Activity {
         storageLp.rightMargin = dp(12);
         header.addView(storageStatusView, storageLp);
 
-        // Frosted Liquid Glass status capsule: Wi-Fi icon + Battery % & icon + Clock
+        // Frosted Liquid Glass status capsule: Wi-Fi icon + Battery % & icon + Clock (tappable for Wi-Fi manager)
         LinearLayout statusCapsule = new LinearLayout(this);
         statusCapsule.setOrientation(LinearLayout.HORIZONTAL);
         statusCapsule.setGravity(Gravity.CENTER_VERTICAL);
         statusCapsule.setPadding(dp(14), dp(7), dp(14), dp(7));
+        statusCapsule.setFocusable(true);
+        statusCapsule.setClickable(true);
+        statusCapsule.setDefaultFocusHighlightEnabled(false);
         statusCapsule.setBackground(LiquidGlassDrawable.floatingPill(Color.parseColor("#16FFFFFF"), dp(18)));
+        statusCapsule.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(hasFocus
+                        ? makeGlassRect(COLOR_CARD_FOCUSED, dp(18), true)
+                        : LiquidGlassDrawable.floatingPill(Color.parseColor("#16FFFFFF"), dp(18)));
+            }
+        });
+        statusCapsule.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showWifiModal();
+            }
+        });
 
         headerWifiIcon = new PortalQuickMenuOverlay.WifiIconView(this);
         LinearLayout.LayoutParams wifiLp = new LinearLayout.LayoutParams(dp(18), dp(14));
@@ -661,6 +747,11 @@ public final class PortalLauncherActivity extends Activity {
         root.addView(installOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // 5b2. Embedded Wi-Fi Network Switcher Modal (works even when Sony stock Settings is absent)
+        wifiOverlay = buildWifiOverlay();
+        root.addView(wifiOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         // 5c. Embedded Quick Menu fallback host (works even when AccessibilityService is unbound / ungranted)
         quickMenuHost = new FrameLayout(this);
         quickMenuHost.setVisibility(View.GONE);
@@ -679,6 +770,11 @@ public final class PortalLauncherActivity extends Activity {
                     public void onStateChanged() {
                         updateTopStatus();
                         refreshRunningPackagesAsync(false);
+                    }
+
+                    @Override
+                    public void onOpenWifiManager() {
+                        showWifiModal();
                     }
                 });
 
@@ -1577,6 +1673,805 @@ public final class PortalLauncherActivity extends Activity {
             apkWebServer.stop();
             apkWebServer = null;
         }
+    }
+
+    private void handleOpenWifiExtra(Intent intent) {
+        if (intent != null && intent.getBooleanExtra(EXTRA_OPEN_WIFI_MODAL, false)) {
+            intent.removeExtra(EXTRA_OPEN_WIFI_MODAL);
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showWifiModal();
+                    }
+                }
+            });
+        }
+    }
+
+    private FrameLayout buildWifiOverlay() {
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setBackgroundColor(Color.parseColor("#B806070A"));
+        scrim.setVisibility(View.GONE);
+        scrim.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (isWifiPasswordPanelVisible()) {
+                    showWifiListPanel(true);
+                } else {
+                    hideWifiModal();
+                }
+            }
+        });
+        scrim.setFocusable(false);
+        scrim.setFocusableInTouchMode(false);
+        scrim.setDefaultFocusHighlightEnabled(false);
+
+        LinearLayout dialog = new LinearLayout(this);
+        wifiDialogCard = dialog;
+        dialog.setOrientation(LinearLayout.VERTICAL);
+        dialog.setPadding(dp(26), dp(22), dp(26), dp(20));
+        dialog.setBackground(LiquidGlassDrawable.floatingPill(Color.parseColor("#EE16181D"), dp(20)));
+        dialog.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                // Consume clicks inside dialog so scrim does not dismiss it.
+            }
+        });
+        dialog.setFocusable(false);
+        dialog.setFocusableInTouchMode(false);
+        dialog.setDefaultFocusHighlightEnabled(false);
+
+        // --- Sub-view A: Wi-Fi list panel ---
+        wifiListPanel = new LinearLayout(this);
+        wifiListPanel.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView title = new TextView(this);
+        title.setText("Wi-Fi 网络");
+        title.setTextColor(COLOR_TEXT_PRIMARY);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        titleCol.addView(title);
+
+        wifiSummaryView = new TextView(this);
+        wifiSummaryView.setTextColor(COLOR_TEXT_SECONDARY);
+        wifiSummaryView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        wifiSummaryView.setPadding(0, dp(3), 0, 0);
+        titleCol.addView(wifiSummaryView);
+
+        headerRow.addView(titleCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        wifiScanBtn = createActionPill("扫描", COLOR_CARD, COLOR_CARD_FOCUSED);
+        wifiScanBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+        wifiScanBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                refreshWifiListAsync(true);
+            }
+        });
+        headerRow.addView(wifiScanBtn, pillMargins());
+
+        wifiCloseBtn = createActionPill("关闭", COLOR_CARD, COLOR_CARD_FOCUSED);
+        wifiCloseBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+        wifiCloseBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideWifiModal();
+            }
+        });
+        headerRow.addView(wifiCloseBtn);
+
+        wifiListPanel.addView(headerRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        wifiStatusView = new TextView(this);
+        wifiStatusView.setTextColor(COLOR_TEXT_SECONDARY);
+        wifiStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        wifiStatusView.setPadding(dp(2), dp(10), dp(2), dp(10));
+        wifiListPanel.addView(wifiStatusView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        ScrollView listScroll = new ScrollView(this);
+        listScroll.setVerticalScrollBarEnabled(false);
+        listScroll.setVerticalFadingEdgeEnabled(true);
+        listScroll.setFadingEdgeLength(dp(12));
+        listScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        listScroll.setFocusable(false);
+        listScroll.setDefaultFocusHighlightEnabled(false);
+
+        wifiListContainer = new LinearLayout(this);
+        wifiListContainer.setOrientation(LinearLayout.VERTICAL);
+        wifiListContainer.setPadding(dp(2), dp(2), dp(2), dp(6));
+        listScroll.addView(wifiListContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        wifiListPanel.addView(listScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(312)));
+
+        dialog.addView(wifiListPanel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // --- Sub-view B: Password entry panel (inline inside same modal, no AlertDialog) ---
+        wifiPasswordPanel = new LinearLayout(this);
+        wifiPasswordPanel.setOrientation(LinearLayout.VERTICAL);
+        wifiPasswordPanel.setVisibility(View.GONE);
+
+        wifiPwdTitleView = new TextView(this);
+        wifiPwdTitleView.setTextColor(COLOR_TEXT_PRIMARY);
+        wifiPwdTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        wifiPwdTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        wifiPasswordPanel.addView(wifiPwdTitleView);
+
+        wifiPwdSubView = new TextView(this);
+        wifiPwdSubView.setTextColor(COLOR_TEXT_SECONDARY);
+        wifiPwdSubView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        wifiPwdSubView.setPadding(0, dp(4), 0, dp(16));
+        wifiPasswordPanel.addView(wifiPwdSubView);
+
+        LinearLayout pwdRow = new LinearLayout(this);
+        pwdRow.setOrientation(LinearLayout.HORIZONTAL);
+        pwdRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        wifiPwdInput = new EditText(this);
+        wifiPwdInput.setHint("输入 Wi-Fi 密码（8–63 位）");
+        wifiPwdInput.setHintTextColor(COLOR_TEXT_TERTIARY);
+        wifiPwdInput.setTextColor(COLOR_TEXT_PRIMARY);
+        wifiPwdInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        wifiPwdInput.setSingleLine(true);
+        wifiPwdInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        wifiPwdInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        wifiPwdInput.setPadding(dp(14), dp(11), dp(14), dp(11));
+        wifiPwdInput.setDefaultFocusHighlightEnabled(false);
+        wifiPwdInput.setBackground(LiquidGlassDrawable.subtleCard(Color.parseColor("#1AFFFFFF"), dp(12)));
+        wifiPwdInput.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(hasFocus
+                        ? makeGlassRect(Color.parseColor("#24FFFFFF"), dp(12), true)
+                        : LiquidGlassDrawable.subtleCard(Color.parseColor("#1AFFFFFF"), dp(12)));
+            }
+        });
+        wifiPwdInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                if (actionId == EditorInfo.IME_ACTION_DONE
+                        || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                    submitWifiPassword();
+                    return true;
+                }
+                return false;
+            }
+        });
+        LinearLayout.LayoutParams pwdInputLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pwdInputLp.rightMargin = dp(10);
+        pwdRow.addView(wifiPwdInput, pwdInputLp);
+
+        wifiPwdToggleBtn = createActionPill("显示密码", COLOR_CARD, COLOR_CARD_FOCUSED);
+        wifiPwdToggleBtn.setPadding(dp(16), dp(11), dp(16), dp(11));
+        wifiPwdToggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleWifiPasswordVisibility();
+            }
+        });
+        pwdRow.addView(wifiPwdToggleBtn);
+
+        wifiPasswordPanel.addView(pwdRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout pwdBtnRow = new LinearLayout(this);
+        pwdBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        pwdBtnRow.setGravity(Gravity.END);
+        pwdBtnRow.setPadding(0, dp(22), 0, 0);
+
+        wifiPwdBackBtn = createActionPill("返回列表", COLOR_CARD, COLOR_CARD_FOCUSED);
+        wifiPwdBackBtn.setPadding(dp(22), dp(10), dp(22), dp(10));
+        wifiPwdBackBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showWifiListPanel(true);
+            }
+        });
+        pwdBtnRow.addView(wifiPwdBackBtn, pillMargins());
+
+        wifiPwdConnectBtn = createActionPill("连接", Color.parseColor("#2434D399"), Color.parseColor("#4D34D399"));
+        wifiPwdConnectBtn.setPadding(dp(26), dp(10), dp(26), dp(10));
+        wifiPwdConnectBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                submitWifiPassword();
+            }
+        });
+        pwdBtnRow.addView(wifiPwdConnectBtn);
+
+        wifiPasswordPanel.addView(pwdBtnRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        dialog.addView(wifiPasswordPanel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        scrim.addView(dialog, new FrameLayout.LayoutParams(
+                dp(660), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        return scrim;
+    }
+
+    private boolean isWifiModalVisible() {
+        return wifiOverlay != null && wifiOverlay.getVisibility() == View.VISIBLE;
+    }
+
+    private boolean isWifiPasswordPanelVisible() {
+        return wifiPasswordPanel != null && wifiPasswordPanel.getVisibility() == View.VISIBLE;
+    }
+
+    private void showWifiModal() {
+        if (isInstallModalVisible()) {
+            hideInstallModal();
+        }
+        if (isUninstallModalVisible()) {
+            hideUninstallModal();
+        }
+        if (isEmbeddedQuickMenuVisible()) {
+            embeddedQuickMenu.dismissImmediate();
+        }
+        showWifiListPanel(false);
+        wifiPendingAutoScan = true;
+        wifiOverlay.setVisibility(View.VISIBLE);
+        wifiSummaryView.setText("正在读取当前 Wi-Fi 状态...");
+        wifiStatusView.setText("正在读取已保存与附近网络...");
+        wifiStatusView.setTextColor(COLOR_TEXT_SECONDARY);
+        requestDefaultWifiFocus();
+        refreshWifiListAsync(false);
+    }
+
+    private void hideWifiModal() {
+        mainHandler.removeCallbacks(wifiPollConnectRunnable);
+        wifiPollRemaining = 0;
+        wifiPendingAutoScan = false;
+        wifiConnectingTargetSsid = null;
+        pendingWifiEntry = null;
+        hideSoftKeyboard();
+        if (wifiOverlay != null) {
+            wifiOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    private void showWifiListPanel(boolean focusScan) {
+        hideSoftKeyboard();
+        pendingWifiEntry = null;
+        if (wifiPasswordPanel != null) {
+            wifiPasswordPanel.setVisibility(View.GONE);
+        }
+        if (wifiListPanel != null) {
+            wifiListPanel.setVisibility(View.VISIBLE);
+        }
+        if (wifiDialogCard != null) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) wifiDialogCard.getLayoutParams();
+            if (lp != null) {
+                lp.gravity = Gravity.CENTER;
+                lp.topMargin = 0;
+                wifiDialogCard.setLayoutParams(lp);
+            }
+        }
+        if (focusScan) {
+            requestDefaultWifiFocus();
+        }
+    }
+
+    private void showWifiPasswordPanel(PortalWifiCli.WifiEntry entry) {
+        pendingWifiEntry = entry;
+        wifiPasswordVisible = false;
+        wifiPwdTitleView.setText("连接到 " + entry.ssid);
+        String band = entry.bandLabel();
+        wifiPwdSubView.setText("加密方式：" + entry.securityLabel() + (band.isEmpty() ? "" : ("  •  " + band + " 频段")));
+        wifiPwdInput.setText("");
+        wifiPwdInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        wifiPwdToggleBtn.setText("显示密码");
+        wifiListPanel.setVisibility(View.GONE);
+        wifiPasswordPanel.setVisibility(View.VISIBLE);
+        if (wifiDialogCard != null) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) wifiDialogCard.getLayoutParams();
+            if (lp != null) {
+                // Anchor near the top so both input and action buttons stay completely above Sony's IME keyboard.
+                lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                lp.topMargin = dp(44);
+                wifiDialogCard.setLayoutParams(lp);
+            }
+        }
+        wifiPwdInput.post(new Runnable() {
+            @Override
+            public void run() {
+                if (wifiPwdInput != null && isWifiPasswordPanelVisible()) {
+                    wifiPwdInput.requestFocus();
+                    InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.showSoftInput(wifiPwdInput, InputMethodManager.SHOW_IMPLICIT);
+                    }
+                }
+            }
+        });
+    }
+
+    private void toggleWifiPasswordVisibility() {
+        wifiPasswordVisible = !wifiPasswordVisible;
+        int sel = wifiPwdInput.getSelectionEnd();
+        wifiPwdInput.setInputType(wifiPasswordVisible
+                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
+        wifiPwdInput.setSelection(Math.max(0, sel));
+        wifiPwdToggleBtn.setText(wifiPasswordVisible ? "隐藏密码" : "显示密码");
+    }
+
+    private void hideSoftKeyboard() {
+        if (wifiPwdInput == null) {
+            return;
+        }
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.hideSoftInputFromWindow(wifiPwdInput.getWindowToken(), 0);
+        }
+    }
+
+    private void requestDefaultWifiFocus() {
+        final View target = isWifiPasswordPanelVisible() ? wifiPwdInput : wifiScanBtn;
+        if (target != null) {
+            target.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (isWifiModalVisible()) {
+                        target.requestFocus();
+                    }
+                }
+            });
+        }
+    }
+
+    private void setWifiStatus(String text, boolean isError, boolean isSuccess) {
+        if (wifiStatusView == null) {
+            return;
+        }
+        wifiStatusView.setText(text);
+        if (isError) {
+            wifiStatusView.setTextColor(COLOR_ACCENT_RED);
+        } else if (isSuccess) {
+            wifiStatusView.setTextColor(COLOR_ACCENT_GREEN);
+        } else {
+            wifiStatusView.setTextColor(COLOR_TEXT_SECONDARY);
+        }
+    }
+
+    private void refreshWifiListAsync(final boolean triggerScan) {
+        if (wifiScanning) {
+            return;
+        }
+        wifiScanning = true;
+        if (wifiScanBtn != null) {
+            wifiScanBtn.setText(triggerScan ? "扫描中..." : "读取中...");
+        }
+        if (wifiConnectingTargetSsid == null) {
+            setWifiStatus(triggerScan ? "正在扫描附近 Wi-Fi（约 5 秒）..." : "正在读取 Wi-Fi 列表...", false, false);
+        }
+        final int tlsPort = getEffectiveTlsPort();
+        wifiExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final PortalWifiCli.WifiSnapshot snap = PortalWifiCli.queryWifi(
+                        PortalLauncherActivity.this, tlsPort, triggerScan);
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        wifiScanning = false;
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (wifiScanBtn != null) {
+                            wifiScanBtn.setText("扫描");
+                        }
+                        renderWifiSnapshot(snap, triggerScan);
+                    }
+                });
+            }
+        });
+    }
+
+    private void renderWifiSnapshot(PortalWifiCli.WifiSnapshot snap, boolean fromScan) {
+        if (!isWifiModalVisible()) {
+            return;
+        }
+        if (!snap.ok) {
+            wifiSummaryView.setText("无法读取 Wi-Fi 状态");
+            setWifiStatus("读取失败：" + snap.error + "（需已通过引导授权本机无线 ADB）", true, false);
+            return;
+        }
+
+        if (!snap.wifiEnabled) {
+            wifiSummaryView.setText("Wi-Fi 已关闭");
+        } else if (!snap.connectedSsid.isEmpty()) {
+            StringBuilder sum = new StringBuilder();
+            sum.append("当前已连接：").append(snap.connectedSsid);
+            if (snap.connectedFreq >= 4900) {
+                sum.append("  •  5G");
+            } else if (snap.connectedFreq >= 2400) {
+                sum.append("  •  2.4G");
+            }
+            if (!snap.connectedIp.isEmpty()) {
+                sum.append("  •  ").append(snap.connectedIp);
+            }
+            wifiSummaryView.setText(sum.toString());
+        } else {
+            wifiSummaryView.setText("当前未连接 Wi-Fi（可点击下方网络直接连接）");
+        }
+
+        if (wifiConnectingTargetSsid == null) {
+            int count = snap.entries.size();
+            setWifiStatus(
+                    fromScan ? ("扫描完成，共发现 " + count + " 个网络 • 点击连接")
+                            : ("共 " + count + " 个可用/已保存网络 • 点右上角「扫描」刷新附近信号"),
+                    false,
+                    false);
+        }
+
+        wifiListContainer.removeAllViews();
+        if (snap.entries.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("暂未发现 Wi-Fi 网络，请点击「扫描」重试");
+            empty.setTextColor(COLOR_TEXT_SECONDARY);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            empty.setPadding(dp(16), dp(22), dp(16), dp(22));
+            empty.setGravity(Gravity.CENTER);
+            wifiListContainer.addView(empty, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+
+        for (final PortalWifiCli.WifiEntry entry : snap.entries) {
+            wifiListContainer.addView(createWifiRowView(entry), wifiRowMargins());
+        }
+
+        if (!fromScan && wifiPendingAutoScan && snap.wifiEnabled && wifiConnectingTargetSsid == null) {
+            wifiPendingAutoScan = false;
+            refreshWifiListAsync(true);
+        } else if (fromScan) {
+            wifiPendingAutoScan = false;
+        }
+    }
+
+    private View createWifiRowView(final PortalWifiCli.WifiEntry entry) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(10), dp(7), dp(10), dp(7));
+        int bgTint = entry.connected ? Color.parseColor("#1834D399") : COLOR_PANEL;
+        row.setBackground(LiquidGlassDrawable.subtleCard(bgTint, dp(14)));
+
+        LinearLayout mainArea = new LinearLayout(this);
+        mainArea.setOrientation(LinearLayout.HORIZONTAL);
+        mainArea.setGravity(Gravity.CENTER_VERTICAL);
+        mainArea.setPadding(dp(8), dp(6), dp(10), dp(6));
+        mainArea.setFocusable(true);
+        mainArea.setClickable(true);
+        mainArea.setDefaultFocusHighlightEnabled(false);
+        mainArea.setBackground(null);
+        mainArea.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(hasFocus ? makeGlassRect(COLOR_CARD_FOCUSED, dp(11), true) : null);
+            }
+        });
+        mainArea.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onWifiEntryClicked(entry);
+            }
+        });
+
+        PortalQuickMenuOverlay.WifiIconView icon = new PortalQuickMenuOverlay.WifiIconView(this);
+        icon.setConnected(entry.connected || entry.inRange);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(20), dp(16));
+        iconLp.rightMargin = dp(12);
+        mainArea.addView(icon, iconLp);
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView ssidView = new TextView(this);
+        ssidView.setText(entry.ssid);
+        ssidView.setTextColor(COLOR_TEXT_PRIMARY);
+        ssidView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        ssidView.setTypeface(Typeface.DEFAULT_BOLD);
+        ssidView.setSingleLine(true);
+        ssidView.setEllipsize(TextUtils.TruncateAt.END);
+        textCol.addView(ssidView);
+
+        StringBuilder meta = new StringBuilder();
+        if (entry.connected) {
+            meta.append("● 已连接");
+        } else if (entry.saved) {
+            meta.append(entry.inRange ? "已保存 • 点击一键连接" : "已保存（不在范围内）");
+        } else if (entry.isEnterprise()) {
+            meta.append("企业级网络（暂不支持）");
+        } else {
+            meta.append(entry.needsPassword() ? "需要密码" : "开放网络");
+        }
+        String band = entry.bandLabel();
+        if (!band.isEmpty()) {
+            meta.append("  •  ").append(band);
+        }
+        if (entry.inRange && entry.rssi > -100) {
+            meta.append("  •  ").append(entry.rssi).append(" dBm");
+        }
+        meta.append("  •  ").append(entry.securityLabel());
+
+        TextView metaView = new TextView(this);
+        metaView.setText(meta.toString());
+        metaView.setTextColor(entry.connected ? COLOR_ACCENT_GREEN : COLOR_TEXT_SECONDARY);
+        metaView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        metaView.setSingleLine(true);
+        metaView.setEllipsize(TextUtils.TruncateAt.END);
+        metaView.setPadding(0, dp(2), 0, 0);
+        textCol.addView(metaView);
+
+        mainArea.addView(textCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (entry.needsPassword() && !entry.connected) {
+            PortalQuickMenuOverlay.PsIconView lockIcon = new PortalQuickMenuOverlay.PsIconView(
+                    this, PortalQuickMenuOverlay.PsIconView.ICON_LOCK);
+            LinearLayout.LayoutParams lockLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+            lockLp.leftMargin = dp(8);
+            mainArea.addView(lockIcon, lockLp);
+        }
+
+        row.addView(mainArea, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (entry.saved && entry.networkId >= 0) {
+            TextView forgetBtn = new TextView(this);
+            forgetBtn.setText("忘记");
+            forgetBtn.setTextColor(COLOR_TEXT_PRIMARY);
+            forgetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            forgetBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            forgetBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+            forgetBtn.setFocusable(true);
+            forgetBtn.setClickable(true);
+            forgetBtn.setDefaultFocusHighlightEnabled(false);
+            forgetBtn.setBackground(LiquidGlassDrawable.quietTile(COLOR_ACCENT_RED_BG, dp(10)));
+            forgetBtn.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                @Override
+                public void onFocusChange(View v, boolean hasFocus) {
+                    v.setBackground(hasFocus
+                            ? makeGlassRect(COLOR_ACCENT_RED_BG_FOCUSED, COLOR_ACCENT_RED, dp(10), true)
+                            : LiquidGlassDrawable.quietTile(COLOR_ACCENT_RED_BG, dp(10)));
+                }
+            });
+            forgetBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    forgetWifiEntry(entry);
+                }
+            });
+            LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            fLp.leftMargin = dp(8);
+            row.addView(forgetBtn, fLp);
+        }
+        return row;
+    }
+
+    private LinearLayout.LayoutParams wifiRowMargins() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(7);
+        return lp;
+    }
+
+    private void onWifiEntryClicked(PortalWifiCli.WifiEntry entry) {
+        if (entry.connected) {
+            setWifiStatus("已连接到 " + entry.ssid, false, true);
+            return;
+        }
+        if (entry.isEnterprise()) {
+            setWifiStatus("暂不支持企业级 802.1X Wi-Fi 认证", true, false);
+            return;
+        }
+        if (entry.saved && entry.networkId >= 0) {
+            if (!wifiActionPending) {
+                connectSavedWifiEntry(entry);
+            }
+        } else if (!entry.needsPassword()) {
+            if (!wifiActionPending) {
+                connectNewWifiEntry(entry, "");
+            }
+        } else {
+            showWifiPasswordPanel(entry);
+        }
+    }
+
+    private void submitWifiPassword() {
+        PortalWifiCli.WifiEntry entry = pendingWifiEntry;
+        if (entry == null) {
+            showWifiListPanel(true);
+            return;
+        }
+        String password = wifiPwdInput.getText() != null ? wifiPwdInput.getText().toString() : "";
+        if (entry.security != PortalWifiCli.SEC_WEP && (password.length() < 8 || password.length() > 63)) {
+            showBanner("Wi-Fi 密码长度需为 8–63 位", true);
+            return;
+        }
+        showWifiListPanel(true);
+        if (!wifiActionPending) {
+            connectNewWifiEntry(entry, password);
+        }
+    }
+
+    private void connectSavedWifiEntry(final PortalWifiCli.WifiEntry entry) {
+        wifiActionPending = true;
+        wifiPendingAutoScan = false;
+        wifiConnectingTargetSsid = entry.ssid;
+        setWifiStatus("正在切换到 " + entry.ssid + "...", false, false);
+        final int tlsPort = getEffectiveTlsPort();
+        wifiExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final PortalWifiCli.ActionResult res = PortalWifiCli.connectSaved(
+                        PortalLauncherActivity.this, tlsPort, entry.networkId);
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        wifiActionPending = false;
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (res.ok) {
+                            startWifiConnectPolling(entry.ssid);
+                        } else {
+                            wifiConnectingTargetSsid = null;
+                            setWifiStatus("连接失败：" + res.message, true, false);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void connectNewWifiEntry(final PortalWifiCli.WifiEntry entry, final String password) {
+        wifiActionPending = true;
+        wifiPendingAutoScan = false;
+        wifiConnectingTargetSsid = entry.ssid;
+        setWifiStatus("正在保存并连接 " + entry.ssid + "...", false, false);
+        final int tlsPort = getEffectiveTlsPort();
+        wifiExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final PortalWifiCli.ActionResult res = PortalWifiCli.connectNew(
+                        PortalLauncherActivity.this, tlsPort, entry.ssid, entry.security, password);
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        wifiActionPending = false;
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (res.ok) {
+                            startWifiConnectPolling(entry.ssid);
+                        } else {
+                            wifiConnectingTargetSsid = null;
+                            setWifiStatus("连接失败：" + res.message, true, false);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void forgetWifiEntry(final PortalWifiCli.WifiEntry entry) {
+        if (wifiActionPending || entry.networkId < 0) {
+            return;
+        }
+        wifiActionPending = true;
+        setWifiStatus("正在忘记 " + entry.ssid + "...", false, false);
+        final int tlsPort = getEffectiveTlsPort();
+        wifiExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final PortalWifiCli.ActionResult res = PortalWifiCli.forgetNetwork(
+                        PortalLauncherActivity.this, tlsPort, entry.networkId);
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        wifiActionPending = false;
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (res.ok) {
+                            showBanner("已忘记 " + entry.ssid, false);
+                            refreshWifiListAsync(false);
+                        } else {
+                            setWifiStatus("忘记网络失败：" + res.message, true, false);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void startWifiConnectPolling(String targetSsid) {
+        wifiConnectingTargetSsid = targetSsid;
+        wifiPollRemaining = 7;
+        setWifiStatus("正在连接 " + targetSsid + "，等待获取 IP...", false, false);
+        mainHandler.removeCallbacks(wifiPollConnectRunnable);
+        mainHandler.postDelayed(wifiPollConnectRunnable, 1500L);
+    }
+
+    private void pollWifiConnectProgress() {
+        if (!isWifiModalVisible() || wifiConnectingTargetSsid == null) {
+            return;
+        }
+        final String target = wifiConnectingTargetSsid;
+        final int tlsPort = getEffectiveTlsPort();
+        wifiExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final PortalWifiCli.WifiSnapshot snap = PortalWifiCli.queryWifi(
+                        PortalLauncherActivity.this, tlsPort, false);
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || isDestroyed() || !isWifiModalVisible()) {
+                            return;
+                        }
+                        if (snap.ok && target.equals(snap.connectedSsid) && !snap.connectedIp.isEmpty()) {
+                            wifiConnectingTargetSsid = null;
+                            wifiPollRemaining = 0;
+                            renderWifiSnapshot(snap, false);
+                            setWifiStatus("已连接到 " + target + "（" + snap.connectedIp + "）", false, true);
+                            showBanner("Wi-Fi 已切换至 " + target, false);
+                            PortalSystemHelper.restoreBootState(PortalLauncherActivity.this, "wifi_switched");
+                            restartNsdDiscovery();
+                            updateTopStatus();
+                            return;
+                        }
+                        wifiPollRemaining--;
+                        if (wifiPollRemaining > 0) {
+                            if (snap.ok) {
+                                renderWifiSnapshot(snap, false);
+                            }
+                            setWifiStatus("正在连接 " + target + "...", false, false);
+                            mainHandler.postDelayed(wifiPollConnectRunnable, 1500L);
+                        } else {
+                            wifiConnectingTargetSsid = null;
+                            if (snap.ok) {
+                                renderWifiSnapshot(snap, false);
+                            }
+                            setWifiStatus("连接 " + target + " 超时，请核对密码或信号后重试", true, false);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private static boolean isViewDescendant(View child, ViewGroup ancestor) {
+        if (child == null || ancestor == null) {
+            return false;
+        }
+        ViewParent p = child.getParent();
+        while (p != null) {
+            if (p == ancestor) {
+                return true;
+            }
+            p = p.getParent();
+        }
+        return false;
     }
 
     private FrameLayout buildUninstallOverlay() {
