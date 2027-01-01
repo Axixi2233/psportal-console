@@ -4,9 +4,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -15,6 +17,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
@@ -23,17 +26,23 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.text.SimpleDateFormat;
+import java.util.Collections;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * PS Portal native-style right-edge Quick Menu overlay hosted inside PortalHotkeyService
@@ -49,9 +58,9 @@ import java.util.Locale;
 final class PortalQuickMenuOverlay {
     private static final String TAG = "PortalQuickMenu";
 
-    private static final int PANEL_WIDTH_DP = 324;
-    private static final int EDGE_WIDTH_DP = 24;
-    private static final int EDGE_HEIGHT_DP = 160;
+    private static final int PANEL_WIDTH_DP = 408;
+    private static final int EDGE_WIDTH_DP = 40;
+    private static final int EDGE_HEIGHT_DP = 196;
 
     private static final int COLOR_SCRIM = Color.parseColor("#9E08090B");
     private static final int COLOR_CARD_BG = Color.parseColor("#10FFFFFF");
@@ -116,6 +125,10 @@ final class PortalQuickMenuOverlay {
     private PsSliderView volumeSlider;
     private TextView volumeValueView;
 
+    private View appListEntryRow;
+    private TextView appListCountView;
+    private View perfModeRow;
+    private TextView perfModeValueView;
     private View consoleRow;
     private View usbModeRow;
     private TextView wifiNetValueView;
@@ -123,6 +136,25 @@ final class PortalQuickMenuOverlay {
     private TextView usbModeValueView;
     private TextView timeoutValueView;
     private TextView captiveValueView;
+
+    private ScrollView mainMenuScroll;
+    private LinearLayout appListPage;
+    private LinearLayout appListContainer;
+    private View appListBackRow;
+    private TextView appListHeaderCount;
+    private TextView panelNoticeView;
+    private TextView bottomHintView;
+    private boolean inAppListSubmenu;
+    private List<PortalSystemHelper.AppEntry> cachedApps = Collections.emptyList();
+    private final ExecutorService appLoaderExecutor = Executors.newSingleThreadExecutor();
+    private final Runnable hideNoticeRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (panelNoticeView != null) {
+                panelNoticeView.setVisibility(View.GONE);
+            }
+        }
+    };
 
     private final PortalSystemHelper.UsbModeStateListener usbModeStateListener =
             new PortalSystemHelper.UsbModeStateListener() {
@@ -198,6 +230,7 @@ final class PortalQuickMenuOverlay {
         mainHandler.removeCallbacksAndMessages(null);
         dismissImmediate();
         detachEdgeStrip();
+        appLoaderExecutor.shutdownNow();
     }
 
     void onForegroundPackageChanged(final String packageName) {
@@ -207,6 +240,7 @@ final class PortalQuickMenuOverlay {
         // Ignore transient system overlays / IMEs that do not replace the user app.
         if ("android".equals(packageName)
                 || "com.android.systemui".equals(packageName)
+                || (Build.VERSION.SDK_INT >= 35 && "com.playstation.qlite.systemui".equals(packageName))
                 || packageName.startsWith("jp.co.omronsoft.")) {
             return;
         }
@@ -214,8 +248,11 @@ final class PortalQuickMenuOverlay {
             @Override
             public void run() {
                 currentForegroundPackage = packageName;
-                boolean isSonyNative = PortalSystemHelper.STOCK_HOME_PACKAGE.equals(packageName)
-                        || "com.playstation.qlite.systemui".equals(packageName);
+                // On stock Android 13, Qmaster/SystemUI own the top-right swipe; on Android 15 (Qmaster 8.0),
+                // Sony moved its menu to the PS button, so keep our top-right swipe strip always enabled.
+                boolean isSonyNative = Build.VERSION.SDK_INT < 35
+                        && (PortalSystemHelper.STOCK_HOME_PACKAGE.equals(packageName)
+                        || "com.playstation.qlite.systemui".equals(packageName));
                 edgeTriggerAllowed = !isSonyNative;
                 updateEdgeStripVisibility();
             }
@@ -248,9 +285,22 @@ final class PortalQuickMenuOverlay {
         if (edgeStripAttached || windowManager == null) {
             return;
         }
-        View strip = new View(themedContext);
+        final View strip = new View(themedContext);
         strip.setBackgroundColor(Color.TRANSPARENT);
         strip.setOnTouchListener(new EdgeSwipeTouchListener());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            strip.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override
+                public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                           int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                    int w = right - left;
+                    int h = bottom - top;
+                    if (w > 0 && h > 0) {
+                        v.setSystemGestureExclusionRects(Collections.singletonList(new Rect(0, 0, w, h)));
+                    }
+                }
+            });
+        }
 
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 dp(EDGE_WIDTH_DP),
@@ -370,6 +420,15 @@ final class PortalQuickMenuOverlay {
         mainHandler.removeCallbacks(refreshClockRunnable);
         mainHandler.postDelayed(refreshClockRunnable, 10_000L);
         PortalSystemHelper.addUsbModeStateListener(usbModeStateListener);
+        PortalSystemHelper.refreshQhenStateAsync(appContext, new Runnable() {
+            @Override
+            public void run() {
+                if (panelVisible) {
+                    refreshDynamicState();
+                }
+            }
+        });
+        preloadAppsForSubmenu();
     }
 
     private void dismissAnimated() {
@@ -397,7 +456,9 @@ final class PortalQuickMenuOverlay {
         PortalSystemHelper.removeUsbModeStateListener(usbModeStateListener);
         mainHandler.removeCallbacks(refreshClockRunnable);
         mainHandler.removeCallbacks(restorePanelFocusRunnable);
+        mainHandler.removeCallbacks(hideNoticeRunnable);
         focusTemporarilyReleased = false;
+        inAppListSubmenu = false;
         if (panelAttached && overlayRoot != null) {
             if (embeddedHost != null) {
                 embeddedHost.removeView(overlayRoot);
@@ -414,6 +475,17 @@ final class PortalQuickMenuOverlay {
         scrimView = null;
         panelShell = null;
         panelView = null;
+        mainMenuScroll = null;
+        appListPage = null;
+        appListContainer = null;
+        appListBackRow = null;
+        appListHeaderCount = null;
+        panelNoticeView = null;
+        bottomHintView = null;
+        appListEntryRow = null;
+        appListCountView = null;
+        perfModeRow = null;
+        perfModeValueView = null;
         panelAttached = false;
         panelVisible = false;
         panelAnimatingOut = false;
@@ -427,11 +499,18 @@ final class PortalQuickMenuOverlay {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
+                if (inAppListSubmenu) {
+                    hideAppListSubmenu();
+                    return true;
+                }
                 dismissAnimated();
                 return true;
             }
             View focused = overlayRoot.findFocus();
             if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if (inAppListSubmenu) {
+                    return true;
+                }
                 int dir = (code == KeyEvent.KEYCODE_DPAD_RIGHT) ? 1 : -1;
                 if (focused == brightnessCard) {
                     stepBrightness(dir);
@@ -445,8 +524,9 @@ final class PortalQuickMenuOverlay {
             }
             if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
                 if (focused == null) {
-                    if (brightnessCard != null) {
-                        brightnessCard.requestFocus();
+                    View fallback = inAppListSubmenu ? appListBackRow : brightnessCard;
+                    if (fallback != null) {
+                        fallback.requestFocus();
                     }
                     return true;
                 }
@@ -477,6 +557,15 @@ final class PortalQuickMenuOverlay {
     private void notifyUser(String message, boolean isError) {
         if (fallbackCallback != null) {
             fallbackCallback.onNotice(message, isError);
+        }
+        if (panelNoticeView != null && message != null && !message.isEmpty()) {
+            panelNoticeView.setText(message);
+            panelNoticeView.setTextColor(isError ? Color.parseColor("#FCA5A5") : COLOR_ACCENT_GREEN);
+            panelNoticeView.setBackground(LiquidGlassDrawable.floatingPill(
+                    isError ? Color.parseColor("#2A7F1D1D") : Color.parseColor("#2414532D"), dp(12)));
+            panelNoticeView.setVisibility(View.VISIBLE);
+            mainHandler.removeCallbacks(hideNoticeRunnable);
+            mainHandler.postDelayed(hideNoticeRunnable, 2800L);
         }
     }
 
@@ -545,10 +634,17 @@ final class PortalQuickMenuOverlay {
                 if (event.getAction() == KeyEvent.ACTION_DOWN) {
                     int code = event.getKeyCode();
                     if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
+                        if (inAppListSubmenu) {
+                            hideAppListSubmenu();
+                            return true;
+                        }
                         dismissAnimated();
                         return true;
                     }
                     if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                        if (inAppListSubmenu) {
+                            return true;
+                        }
                         View focused = findFocus();
                         int dir = (code == KeyEvent.KEYCODE_DPAD_RIGHT) ? 1 : -1;
                         if (focused == brightnessCard) {
@@ -628,11 +724,13 @@ final class PortalQuickMenuOverlay {
         panelView.addView(topBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 2. Scrollable cards container
-        ScrollView scroll = new ScrollView(themedContext);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.setFocusable(false);
-        scroll.setDefaultFocusHighlightEnabled(false);
+        // 2. Content host holding Main Menu scroll & App List submenu page
+        FrameLayout contentHost = new FrameLayout(themedContext);
+
+        mainMenuScroll = new ScrollView(themedContext);
+        mainMenuScroll.setVerticalScrollBarEnabled(false);
+        mainMenuScroll.setFocusable(false);
+        mainMenuScroll.setDefaultFocusHighlightEnabled(false);
 
         LinearLayout cards = new LinearLayout(themedContext);
         cards.setOrientation(LinearLayout.VERTICAL);
@@ -646,8 +744,56 @@ final class PortalQuickMenuOverlay {
         volumeCard = createSliderCard(PsIconView.ICON_VOLUME, false);
         cards.addView(volumeCard, cardMargins());
 
-        // Card 3: Portal Console shortcut (shown when currently in another app like RemoteLight/Moonlight)
-        consoleRow = createActionCard(PsIconView.ICON_GRID, "Portal 控制台", null, new View.OnClickListener() {
+        // Card 2b: App List submenu entry (native-style secondary app launcher for Qmaster & all apps)
+        LinearLayout appListCard = createActionCardWithValue(
+                PsIconView.ICON_GRID,
+                "应用列表",
+                COLOR_ACCENT_BLUE,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showAppListSubmenu();
+                    }
+                });
+        appListEntryRow = appListCard;
+        appListCountView = (TextView) appListCard.getTag();
+        appListCountView.setText("全部 ›");
+        cards.addView(appListCard, cardMargins());
+
+        // Card 2c: Q-HEN Android 15 Performance Mode toggle (CPU/GPU clock pinning)
+        LinearLayout perfCard = createActionCardWithValue(
+                PsIconView.ICON_PERF,
+                "性能模式",
+                COLOR_TEXT_MUTED,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (PortalSystemHelper.isPerfModeSwitching()) {
+                            notifyUser("性能模式正在切换中，请稍候", false);
+                            return;
+                        }
+                        final boolean nextPerf = !PortalSystemHelper.isPerfModeEnabled();
+                        notifyUser(nextPerf ? "正在开启性能模式..." : "正在切回均衡模式...", false);
+                        PortalSystemHelper.setPerfModeAsync(
+                                appContext,
+                                nextPerf,
+                                new PortalSystemHelper.PerfModeCallback() {
+                                    @Override
+                                    public void onComplete(boolean ok, boolean perfEnabled, String message) {
+                                        notifyUser(message, !ok);
+                                        refreshDynamicState();
+                                    }
+                                });
+                        refreshDynamicState();
+                    }
+                });
+        perfModeRow = perfCard;
+        perfModeValueView = (TextView) perfCard.getTag();
+        perfModeRow.setVisibility(PortalSystemHelper.isPerfModeSupported() ? View.VISIBLE : View.GONE);
+        cards.addView(perfCard, cardMargins());
+
+        // Card 3: Portal Console shortcut (shown when currently in another app like Qmaster/RemoteLight/Moonlight)
+        consoleRow = createActionCard(PsIconView.ICON_SLIDERS, "Portal 控制台", null, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 dismissImmediate();
@@ -886,19 +1032,40 @@ final class PortalQuickMenuOverlay {
             cards.addView(backCard, lastCardLp);
         }
 
-        scroll.addView(cards, new FrameLayout.LayoutParams(
+        mainMenuScroll.addView(cards, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        panelView.addView(scroll, new LinearLayout.LayoutParams(
+        contentHost.addView(mainMenuScroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Secondary page: App List Submenu (hidden until user clicks "应用列表 ›")
+        appListPage = buildAppListSubmenuPage();
+        appListPage.setVisibility(View.GONE);
+        contentHost.addView(appListPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        panelView.addView(contentHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        // Inline toast-free status pill for feedback over Qmaster/third-party apps
+        panelNoticeView = new TextView(themedContext);
+        panelNoticeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        panelNoticeView.setTypeface(Typeface.DEFAULT_BOLD);
+        panelNoticeView.setGravity(Gravity.CENTER);
+        panelNoticeView.setPadding(dp(12), dp(7), dp(12), dp(7));
+        panelNoticeView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams noticeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        noticeLp.setMargins(dp(18), dp(4), dp(18), dp(4));
+        panelView.addView(panelNoticeView, noticeLp);
+
         // 3. Subtle bottom hint
-        TextView hint = new TextView(themedContext);
-        hint.setText("右滑或按 ○ 关闭  •  方向键左右调节滑块");
-        hint.setTextColor(COLOR_TEXT_MUTED);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        hint.setGravity(Gravity.CENTER);
-        hint.setPadding(dp(14), dp(6), dp(14), dp(10));
-        panelView.addView(hint, new LinearLayout.LayoutParams(
+        bottomHintView = new TextView(themedContext);
+        bottomHintView.setText("右滑或按 ○ 关闭  •  方向键左右调节滑块");
+        bottomHintView.setTextColor(COLOR_TEXT_MUTED);
+        bottomHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        bottomHintView.setGravity(Gravity.CENTER);
+        bottomHintView.setPadding(dp(14), dp(6), dp(14), dp(10));
+        panelView.addView(bottomHintView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
@@ -1036,6 +1203,217 @@ final class PortalQuickMenuOverlay {
         return card;
     }
 
+    private LinearLayout buildAppListSubmenuPage() {
+        LinearLayout page = new LinearLayout(themedContext);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(18), dp(2), dp(18), dp(4));
+
+        LinearLayout backCard = createActionCardWithValue(
+                PsIconView.ICON_BACK,
+                "应用列表",
+                COLOR_TEXT_MUTED,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        hideAppListSubmenu();
+                    }
+                });
+        appListBackRow = backCard;
+        appListHeaderCount = (TextView) backCard.getTag();
+        appListHeaderCount.setText("返回");
+        LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headerLp.bottomMargin = dp(8);
+        page.addView(backCard, headerLp);
+
+        ScrollView listScroll = new ScrollView(themedContext);
+        listScroll.setVerticalScrollBarEnabled(false);
+        listScroll.setFocusable(false);
+        listScroll.setDefaultFocusHighlightEnabled(false);
+
+        appListContainer = new LinearLayout(themedContext);
+        appListContainer.setOrientation(LinearLayout.VERTICAL);
+        listScroll.addView(appListContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        page.addView(listScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return page;
+    }
+
+    private void preloadAppsForSubmenu() {
+        appLoaderExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final List<PortalSystemHelper.AppEntry> apps = PortalSystemHelper.loadUserApps(appContext);
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        cachedApps = apps != null ? apps : Collections.<PortalSystemHelper.AppEntry>emptyList();
+                        if (appListCountView != null) {
+                            appListCountView.setText(cachedApps.isEmpty() ? "全部 ›" : (cachedApps.size() + " 个 ›"));
+                        }
+                        if (panelVisible && inAppListSubmenu) {
+                            populateAppListCards(false);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void showAppListSubmenu() {
+        if (appListPage == null || mainMenuScroll == null) {
+            return;
+        }
+        inAppListSubmenu = true;
+        populateAppListCards(true);
+        mainMenuScroll.setVisibility(View.GONE);
+        appListPage.setVisibility(View.VISIBLE);
+        appListPage.setAlpha(0f);
+        appListPage.setTranslationX(dp(44));
+        appListPage.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .setDuration(170L)
+                .setInterpolator(new DecelerateInterpolator(2.0f))
+                .start();
+        if (bottomHintView != null) {
+            bottomHintView.setText("按 × 启动应用  •  按 ○ 返回快捷菜单");
+        }
+        preloadAppsForSubmenu();
+    }
+
+    private void hideAppListSubmenu() {
+        if (!inAppListSubmenu || appListPage == null || mainMenuScroll == null) {
+            return;
+        }
+        inAppListSubmenu = false;
+        appListPage.setVisibility(View.GONE);
+        mainMenuScroll.setVisibility(View.VISIBLE);
+        if (bottomHintView != null) {
+            bottomHintView.setText("右滑或按 ○ 关闭  •  方向键左右调节滑块");
+        }
+        if (appListEntryRow != null) {
+            appListEntryRow.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (appListEntryRow != null) {
+                        appListEntryRow.requestFocus();
+                    }
+                }
+            });
+        }
+    }
+
+    private void populateAppListCards(boolean requestFirstFocus) {
+        if (appListContainer == null) {
+            return;
+        }
+        appListContainer.removeAllViews();
+        if (appListHeaderCount != null) {
+            appListHeaderCount.setText(cachedApps.isEmpty() ? "加载中..." : (cachedApps.size() + " 个"));
+        }
+        if (cachedApps.isEmpty()) {
+            TextView empty = new TextView(themedContext);
+            empty.setText("正在加载已安装应用...");
+            empty.setTextColor(COLOR_TEXT_MUTED);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(12), dp(28), dp(12), dp(28));
+            appListContainer.addView(empty, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            if (requestFirstFocus && appListBackRow != null) {
+                appListBackRow.requestFocus();
+            }
+            return;
+        }
+
+        View firstCard = null;
+        for (int i = 0; i < cachedApps.size(); i++) {
+            final PortalSystemHelper.AppEntry entry = cachedApps.get(i);
+            View card = createAppLaunchCard(entry);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i < cachedApps.size() - 1) {
+                lp.bottomMargin = dp(6);
+            }
+            appListContainer.addView(card, lp);
+            if (firstCard == null) {
+                firstCard = card;
+            }
+        }
+        if (requestFirstFocus) {
+            final View focusTarget = firstCard != null ? firstCard : appListBackRow;
+            if (focusTarget != null) {
+                focusTarget.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (panelVisible && inAppListSubmenu) {
+                            focusTarget.requestFocus();
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    private LinearLayout createAppLaunchCard(final PortalSystemHelper.AppEntry entry) {
+        final LinearLayout card = new LinearLayout(themedContext);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        card.setMinimumHeight(dp(54));
+        card.setBackground(makeCardBg(false));
+        card.setFocusable(true);
+        card.setClickable(true);
+        card.setDefaultFocusHighlightEnabled(false);
+
+        ImageView iconView = new ImageView(themedContext);
+        iconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iconView.setImageDrawable(entry.icon);
+        iconView.setClipToOutline(true);
+        iconView.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(8));
+            }
+        });
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        iconLp.rightMargin = dp(12);
+        card.addView(iconView, iconLp);
+
+        TextView labelView = new TextView(themedContext);
+        labelView.setText(entry.label);
+        labelView.setTextColor(COLOR_TEXT_PRIMARY);
+        labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        labelView.setSingleLine(true);
+        labelView.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(labelView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView chevron = new TextView(themedContext);
+        chevron.setText("›");
+        chevron.setTextColor(COLOR_TEXT_MUTED);
+        chevron.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        card.addView(chevron);
+
+        card.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                card.setBackground(makeCardBg(hasFocus));
+                chevron.setTextColor(hasFocus ? COLOR_TEXT_PRIMARY : COLOR_TEXT_MUTED);
+            }
+        });
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dismissImmediate();
+                PortalSystemHelper.launchApp(appContext, entry);
+            }
+        });
+        return card;
+    }
+
     private void refreshDynamicState() {
         if (overlayRoot == null) {
             return;
@@ -1084,6 +1462,22 @@ final class PortalQuickMenuOverlay {
             wifiAdbValueView.setText(wifiAdb ? "开" : "关");
             wifiAdbValueView.setTextColor(wifiAdb ? COLOR_ACCENT_GREEN : COLOR_TEXT_MUTED);
         }
+        if (perfModeRow != null && perfModeValueView != null) {
+            boolean perfSupported = PortalSystemHelper.isPerfModeSupported();
+            perfModeRow.setVisibility(perfSupported ? View.VISIBLE : View.GONE);
+            if (perfSupported) {
+                if (PortalSystemHelper.isPerfModeSwitching()) {
+                    perfModeValueView.setText("切换中...");
+                    perfModeValueView.setTextColor(COLOR_ACCENT_BLUE);
+                } else if (PortalSystemHelper.isPerfModeEnabled()) {
+                    perfModeValueView.setText("性能最高频");
+                    perfModeValueView.setTextColor(COLOR_ACCENT_GREEN);
+                } else {
+                    perfModeValueView.setText("均衡");
+                    perfModeValueView.setTextColor(COLOR_TEXT_MUTED);
+                }
+            }
+        }
         if (usbModeRow != null && usbModeValueView != null) {
             boolean supported = PortalSystemHelper.isUsbModeSwitchSupported();
             usbModeRow.setVisibility(supported ? View.VISIBLE : View.GONE);
@@ -1093,7 +1487,9 @@ final class PortalQuickMenuOverlay {
                     usbModeValueView.setTextColor(COLOR_ACCENT_BLUE);
                 } else if (PortalSystemHelper.isUsbDeviceModeEnabled()) {
                     boolean configured = PortalSystemHelper.isUsbDeviceConfigured();
-                    usbModeValueView.setText(configured ? "已连PC" : "有线ADB");
+                    usbModeValueView.setText(PortalSystemHelper.isQhenAndroid15()
+                            ? (configured ? "USB-C 已连" : "USB-C")
+                            : (configured ? "已连PC" : "有线ADB"));
                     usbModeValueView.setTextColor(COLOR_ACCENT_GREEN);
                 } else {
                     usbModeValueView.setText("手柄");
@@ -1468,6 +1864,7 @@ final class PortalQuickMenuOverlay {
         static final int ICON_LOCK = 17;
         static final int ICON_USB = 18;
         static final int ICON_TOUCHPAD = 19;
+        static final int ICON_PERF = 20;
 
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1733,6 +2130,19 @@ final class PortalQuickMenuOverlay {
                     float divY = cy + ph * 0.36f;
                     canvas.drawLine(cx - pw, divY, cx + pw, divY, strokePaint);
                     canvas.drawLine(cx, divY, cx, cy + ph, strokePaint);
+                    break;
+                }
+                case ICON_PERF: {
+                    // Clean monochrome lightning bolt icon for Performance mode
+                    path.reset();
+                    path.moveTo(cx + s * 0.06f, cy - s * 0.40f);
+                    path.lineTo(cx - s * 0.24f, cy + s * 0.04f);
+                    path.lineTo(cx + s * 0.02f, cy + s * 0.04f);
+                    path.lineTo(cx - s * 0.08f, cy + s * 0.40f);
+                    path.lineTo(cx + s * 0.26f, cy - s * 0.06f);
+                    path.lineTo(cx - s * 0.01f, cy - s * 0.06f);
+                    path.close();
+                    canvas.drawPath(path, strokePaint);
                     break;
                 }
                 default:

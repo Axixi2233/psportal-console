@@ -20,6 +20,8 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Environment;
@@ -36,7 +38,12 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.text.Collator;
 import java.util.Locale;
 import java.net.Inet4Address;
@@ -77,12 +84,21 @@ final class PortalSystemHelper {
             "/sys/devices/platform/soc/soc:qcom,usb-hub-data/hubAllPowerCtrl";
     private static final String USB_UDC_STATE_PATH =
             "/sys/class/udc/4e00000.dwc3/state";
+    private static final String NSD_ADB_TLS_CONNECT = "_adb-tls-connect._tcp.";
     private static volatile boolean sUsbModeSwitching;
+    private static volatile boolean sPerfModeSwitching;
+    private static volatile boolean sQhenUsbDeviceMode;
+    private static volatile boolean sQhenPerfMode;
+    private static volatile int sCachedAdbTlsPort = -1;
     private static long sLastA11yRebindMs;
     private static Runnable sPendingRebindCheck;
 
     interface UsbModeCallback {
         void onComplete(boolean ok, boolean deviceMode, boolean configured, String message);
+    }
+
+    interface PerfModeCallback {
+        void onComplete(boolean ok, boolean perfEnabled, String message);
     }
 
     interface UsbModeStateListener {
@@ -411,8 +427,34 @@ final class PortalSystemHelper {
         });
     }
 
+    static boolean isQhenAndroid15() {
+        return Build.VERSION.SDK_INT >= 35
+                && (new File(USB_HUB_POWER_CTRL_PATH).exists()
+                || "bengal_515".equals(getSystemProperty("ro.product.vendor.device")));
+    }
+
+    static void setCachedAdbTlsPort(int port) {
+        sCachedAdbTlsPort = (port > 0 && port <= 65535) ? port : -1;
+    }
+
+    static int getCachedAdbTlsPort() {
+        return sCachedAdbTlsPort;
+    }
+
+    static boolean isPerfModeSupported() {
+        return isQhenAndroid15();
+    }
+
+    static boolean isPerfModeEnabled() {
+        return sQhenPerfMode;
+    }
+
+    static boolean isPerfModeSwitching() {
+        return sPerfModeSwitching;
+    }
+
     static boolean isUsbModeSwitchSupported() {
-        return new File(USB_HUB_POWER_CTRL_PATH).exists();
+        return new File(USB_HUB_POWER_CTRL_PATH).exists() || isQhenAndroid15();
     }
 
     static boolean isUsbModeSwitching() {
@@ -420,7 +462,224 @@ final class PortalSystemHelper {
     }
 
     static boolean isUsbDeviceModeEnabled() {
+        if (isQhenAndroid15()) {
+            return sQhenUsbDeviceMode;
+        }
         return "1".equals(readSysfsTrimmed(USB_HUB_POWER_CTRL_PATH));
+    }
+
+    private static boolean isLoopbackPortOpen(int port) {
+        if (port <= 0 || port > 65535) {
+            return false;
+        }
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress("127.0.0.1", port), 180);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static int resolveLoopbackAdbPortBlocking(Context context, int timeoutMs) {
+        int cached = sCachedAdbTlsPort;
+        if (isLoopbackPortOpen(cached)) {
+            return cached;
+        }
+        int propPort = parseSystemPortProp("service.adb.tls.port");
+        if (isLoopbackPortOpen(propPort)) {
+            sCachedAdbTlsPort = propPort;
+            return propPort;
+        }
+        NsdManager nsd = (NsdManager) context.getApplicationContext().getSystemService(Context.NSD_SERVICE);
+        if (nsd == null) {
+            return -1;
+        }
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicInteger foundPort = new AtomicInteger(-1);
+        final NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
+            @Override
+            public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+                latch.countDown();
+            }
+
+            @Override
+            public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+            }
+
+            @Override
+            public void onDiscoveryStarted(String serviceType) {
+            }
+
+            @Override
+            public void onDiscoveryStopped(String serviceType) {
+            }
+
+            @Override
+            public void onServiceFound(NsdServiceInfo serviceInfo) {
+                if (foundPort.get() > 0) {
+                    return;
+                }
+                try {
+                    nsd.resolveService(serviceInfo, new NsdManager.ResolveListener() {
+                        @Override
+                        public void onResolveFailed(NsdServiceInfo info, int errorCode) {
+                        }
+
+                        @Override
+                        public void onServiceResolved(NsdServiceInfo info) {
+                            int p = info.getPort();
+                            if (p > 0 && isLoopbackPortOpen(p)) {
+                                if (foundPort.compareAndSet(-1, p)) {
+                                    sCachedAdbTlsPort = p;
+                                    latch.countDown();
+                                }
+                            }
+                        }
+                    });
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onServiceLost(NsdServiceInfo serviceInfo) {
+            }
+        };
+        try {
+            nsd.discoverServices(NSD_ADB_TLS_CONNECT, NsdManager.PROTOCOL_DNS_SD, listener);
+            latch.await(Math.max(400, timeoutMs), TimeUnit.MILLISECONDS);
+        } catch (Exception ignored) {
+        } finally {
+            try {
+                nsd.stopServiceDiscovery(listener);
+            } catch (Exception ignored) {
+            }
+        }
+        return foundPort.get();
+    }
+
+    private static LocalAdbClient.ShellResult runRootShellViaLoopbackAdb(
+            Context context, String command, int readTimeoutMs) {
+        int port = resolveLoopbackAdbPortBlocking(context, 2200);
+        if (port <= 0) {
+            return new LocalAdbClient.ShellResult(false, "", "本机无线调试未就绪，请先在控制台顶栏完成配对");
+        }
+        LocalAdbClient.ShellResult idRes = LocalAdbClient.runShellBestEffort(context, port, "id -u", 3000);
+        if (!idRes.ok) {
+            return new LocalAdbClient.ShellResult(false, "", "本机无线调试未授权，请先在控制台顶栏完成配对");
+        }
+        if (!"0".equals(idRes.output != null ? idRes.output.trim() : "")) {
+            LocalAdbClient.requestRoot(context, port);
+            sCachedAdbTlsPort = -1;
+            sleepQuietly(1200L);
+            port = resolveLoopbackAdbPortBlocking(context, 3200);
+            if (port <= 0) {
+                return new LocalAdbClient.ShellResult(false, "", "切换 Root 后等待无线 ADB 端口超时，请重试");
+            }
+        }
+        return LocalAdbClient.runShellBestEffort(context, port, command, readTimeoutMs);
+    }
+
+    static void refreshQhenStateAsync(final Context context, final Runnable onUpdated) {
+        if (!isQhenAndroid15()) {
+            return;
+        }
+        final Context appCtx = context.getApplicationContext();
+        USB_MODE_EXECUTOR.execute(new Runnable() {
+            @Override
+            public void run() {
+                int port = resolveLoopbackAdbPortBlocking(appCtx, 1500);
+                if (port <= 0) {
+                    return;
+                }
+                LocalAdbClient.ShellResult res = LocalAdbClient.runShellBestEffort(
+                        appCtx,
+                        port,
+                        "printf '%s|%s' \"$(getprop sys.qhen.usb_device_mode)\" \"$(getprop sys.qhen.perf_mode)\"",
+                        2500);
+                if (!res.ok || res.output == null) {
+                    return;
+                }
+                String[] parts = res.output.trim().split("\\|", -1);
+                if (parts.length >= 2) {
+                    sQhenUsbDeviceMode = "1".equals(parts[0].trim());
+                    sQhenPerfMode = "1".equals(parts[1].trim());
+                    notifyUsbModeStateListeners();
+                    if (onUpdated != null) {
+                        MAIN_HANDLER.post(onUpdated);
+                    }
+                }
+            }
+        });
+    }
+
+    static void setPerfModeAsync(
+            final Context context,
+            final boolean enablePerf,
+            final PerfModeCallback callback) {
+        if (!isQhenAndroid15()) {
+            if (callback != null) {
+                MAIN_HANDLER.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        callback.onComplete(false, false, "仅 Q-HEN Android 15 支持性能模式切换");
+                    }
+                });
+            }
+            return;
+        }
+        if (sPerfModeSwitching) {
+            if (callback != null) {
+                MAIN_HANDLER.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        callback.onComplete(false, sQhenPerfMode, "性能模式正在切换中，请稍候");
+                    }
+                });
+            }
+            return;
+        }
+        final Context appCtx = context.getApplicationContext();
+        sPerfModeSwitching = true;
+        USB_MODE_EXECUTOR.execute(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                boolean actual = sQhenPerfMode;
+                String msg;
+                try {
+                    String val = enablePerf ? "1" : "0";
+                    LocalAdbClient.ShellResult res = runRootShellViaLoopbackAdb(
+                            appCtx,
+                            "setprop sys.qhen.perf_mode " + val + "; sleep 0.15; getprop sys.qhen.perf_mode",
+                            5000);
+                    if (!res.ok) {
+                        msg = (res.error != null && !res.error.isEmpty()) ? res.error : "切换性能模式失败";
+                    } else {
+                        actual = "1".equals(res.output != null ? res.output.trim() : "");
+                        sQhenPerfMode = actual;
+                        ok = (actual == enablePerf);
+                        msg = ok
+                                ? (actual ? "已开启性能模式（CPU/GPU 最高频）" : "已切回均衡模式")
+                                : "性能模式状态未生效，请重试";
+                    }
+                } catch (Throwable t) {
+                    msg = "切换性能模式异常：" + t.getMessage();
+                } finally {
+                    sPerfModeSwitching = false;
+                }
+                final boolean fOk = ok;
+                final boolean fActual = actual;
+                final String fMsg = msg;
+                MAIN_HANDLER.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (callback != null) {
+                            callback.onComplete(fOk, fActual, fMsg);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     static boolean isUsbDeviceConfigured() {
@@ -521,6 +780,33 @@ final class PortalSystemHelper {
                 boolean configured = false;
                 String message;
                 try {
+                    if (isQhenAndroid15()) {
+                        String val = enableDeviceMode ? "1" : "0";
+                        LocalAdbClient.ShellResult res = runRootShellViaLoopbackAdb(
+                                appCtx,
+                                "setprop sys.qhen.usb_device_mode " + val
+                                        + "; sleep 1.2; printf '%s|%s' \"$(getprop sys.qhen.usb_device_mode)\" \"$(cat "
+                                        + USB_UDC_STATE_PATH + " 2>/dev/null)\"",
+                                7000);
+                        if (!res.ok) {
+                            message = (res.error != null && !res.error.isEmpty())
+                                    ? res.error
+                                    : "切换 USB 模式失败，请先完成本机无线调试配对";
+                        } else {
+                            String[] parts = (res.output != null ? res.output.trim() : "").split("\\|", -1);
+                            actualMode = parts.length >= 1 && "1".equals(parts[0].trim());
+                            configured = parts.length >= 2 && "configured".equalsIgnoreCase(parts[1].trim());
+                            sQhenUsbDeviceMode = actualMode;
+                            ok = (actualMode == enableDeviceMode);
+                            if (ok) {
+                                message = actualMode
+                                        ? (configured ? "已切至 USB-C 模式（已连接电脑）" : "已切至 USB-C 模式（可连电脑）")
+                                        : "已切回 DualSense 手柄模式";
+                            } else {
+                                message = "切换 USB 模式未生效，请重试";
+                            }
+                        }
+                    } else {
                     int tlsPort = parseSystemPortProp("service.adb.tls.port");
                     if (enableDeviceMode) {
                         // Ensure adbd stays up so USB FunctionFS (/dev/usb-ffs/adb) binds cleanly.
@@ -569,6 +855,7 @@ final class PortalSystemHelper {
                         message = ok
                                 ? "已切回手柄模式，内置 DualSense 正在恢复"
                                 : "切回手柄模式失败，请重试或重启设备";
+                    }
                     }
                     Log.i(TAG, "setUsbDeviceMode(" + enableDeviceMode + ") ok=" + ok
                             + " actualMode=" + actualMode + " configured=" + configured);

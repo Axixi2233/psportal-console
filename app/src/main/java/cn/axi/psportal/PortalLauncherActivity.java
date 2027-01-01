@@ -256,7 +256,22 @@ public final class PortalLauncherActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         nsdManager = (NsdManager) getSystemService(NSD_SERVICE);
-        setContentView(buildRootView());
+        View root = buildRootView();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override
+                public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                           int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                    int w = right - left;
+                    int h = bottom - top;
+                    if (w > 0 && h > 0) {
+                        v.setSystemGestureExclusionRects(java.util.Collections.singletonList(
+                                new android.graphics.Rect(Math.max(0, w - dp(48)), 0, w, Math.min(h, dp(196)))));
+                    }
+                }
+            });
+        }
+        setContentView(root);
         initLocalAdbKeyAsync(getIntent());
         handleOpenWifiExtra(getIntent());
     }
@@ -2956,6 +2971,7 @@ public final class PortalLauncherActivity extends Activity {
                             if (port > 0 && (host == null || localIp == null || localIp.equals(host.getHostAddress()))) {
                                 boolean portChanged = (discoveredTlsPort != port);
                                 discoveredTlsPort = port;
+                                PortalSystemHelper.setCachedAdbTlsPort(port);
                                 mainHandler.post(new Runnable() {
                                     @Override
                                     public void run() {
