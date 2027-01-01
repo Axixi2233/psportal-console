@@ -21,6 +21,7 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
@@ -833,7 +834,8 @@ final class PortalSystemHelper {
                 continue;
             }
             boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-            if (isSystem) {
+            boolean allowOnAndroid15 = Build.VERSION.SDK_INT >= 35 && STOCK_HOME_PACKAGE.equals(pkg);
+            if (isSystem && !allowOnAndroid15) {
                 continue;
             }
             seenPackages.add(pkg);
