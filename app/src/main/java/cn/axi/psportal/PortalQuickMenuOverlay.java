@@ -1,5 +1,7 @@
 package cn.axi.psportal;
 
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Canvas;
@@ -59,8 +61,8 @@ final class PortalQuickMenuOverlay {
     private static final String TAG = "PortalQuickMenu";
 
     private static final int PANEL_WIDTH_DP = 408;
-    private static final int EDGE_WIDTH_DP = 40;
-    private static final int EDGE_HEIGHT_DP = 196;
+    private static final int EDGE_WIDTH_DP = 16;
+    private static final int EDGE_HEIGHT_DP = 152;
 
     private static final int COLOR_SCRIM = Color.parseColor("#9E08090B");
     private static final int COLOR_CARD_BG = Color.parseColor("#10FFFFFF");
@@ -90,9 +92,18 @@ final class PortalQuickMenuOverlay {
     private long lastPermissionNoticeAtMs;
 
     private View edgeStripView;
+    private WindowManager.LayoutParams edgeStripLayoutParams;
     private boolean edgeStripAttached;
+    private boolean edgeStripPassingThrough;
     private boolean edgeTriggerAllowed = true;
     private String currentForegroundPackage = "";
+
+    private final Runnable restoreEdgeStripTouchableRunnable = new Runnable() {
+        @Override
+        public void run() {
+            restoreEdgeStripTouchable();
+        }
+    };
 
     private FrameLayout overlayRoot;
     private WindowManager.LayoutParams panelWindowParams;
@@ -318,13 +329,16 @@ final class PortalQuickMenuOverlay {
         try {
             windowManager.addView(strip, lp);
             edgeStripView = strip;
+            edgeStripLayoutParams = lp;
             edgeStripAttached = true;
+            edgeStripPassingThrough = false;
         } catch (Exception e) {
             Log.w(TAG, "Failed to attach top-right edge swipe strip", e);
         }
     }
 
     private void detachEdgeStrip() {
+        mainHandler.removeCallbacks(restoreEdgeStripTouchableRunnable);
         if (edgeStripAttached && edgeStripView != null && windowManager != null) {
             try {
                 windowManager.removeViewImmediate(edgeStripView);
@@ -332,7 +346,86 @@ final class PortalQuickMenuOverlay {
             }
         }
         edgeStripView = null;
+        edgeStripLayoutParams = null;
         edgeStripAttached = false;
+        edgeStripPassingThrough = false;
+    }
+
+    private void forwardGestureThroughEdgeStrip(final float startX, final float startY,
+                                                final float endX, final float endY,
+                                                final long durationMs) {
+        if (service == null || !edgeStripAttached || edgeStripView == null
+                || edgeStripLayoutParams == null || windowManager == null
+                || edgeStripPassingThrough || panelVisible) {
+            return;
+        }
+        edgeStripPassingThrough = true;
+        edgeStripLayoutParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        try {
+            windowManager.updateViewLayout(edgeStripView, edgeStripLayoutParams);
+        } catch (Exception e) {
+            edgeStripLayoutParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            edgeStripPassingThrough = false;
+            return;
+        }
+
+        mainHandler.removeCallbacks(restoreEdgeStripTouchableRunnable);
+        mainHandler.postDelayed(restoreEdgeStripTouchableRunnable, durationMs + 260L);
+
+        // Wait briefly so SurfaceFlinger/InputDispatcher commits FLAG_NOT_TOUCHABLE
+        // before injecting the tap/stroke directly onto the underlying app.
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (service == null || !edgeStripPassingThrough) {
+                    restoreEdgeStripTouchable();
+                    return;
+                }
+                Path path = new Path();
+                path.moveTo(startX, startY);
+                if (Math.hypot(endX - startX, endY - startY) >= 2f) {
+                    path.lineTo(endX, endY);
+                }
+                GestureDescription gesture = new GestureDescription.Builder()
+                        .addStroke(new GestureDescription.StrokeDescription(path, 0L, durationMs))
+                        .build();
+                boolean dispatched = false;
+                try {
+                    dispatched = service.dispatchGesture(gesture,
+                            new AccessibilityService.GestureResultCallback() {
+                                @Override
+                                public void onCompleted(GestureDescription gestureDescription) {
+                                    restoreEdgeStripTouchable();
+                                }
+
+                                @Override
+                                public void onCancelled(GestureDescription gestureDescription) {
+                                    restoreEdgeStripTouchable();
+                                }
+                            }, mainHandler);
+                } catch (Exception e) {
+                    Log.w(TAG, "Failed to pass touch through top-right edge strip", e);
+                }
+                if (!dispatched) {
+                    restoreEdgeStripTouchable();
+                }
+            }
+        }, 24L);
+    }
+
+    private void restoreEdgeStripTouchable() {
+        mainHandler.removeCallbacks(restoreEdgeStripTouchableRunnable);
+        if (!edgeStripPassingThrough) {
+            return;
+        }
+        edgeStripPassingThrough = false;
+        if (edgeStripAttached && edgeStripView != null && edgeStripLayoutParams != null && windowManager != null) {
+            edgeStripLayoutParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            try {
+                windowManager.updateViewLayout(edgeStripView, edgeStripLayoutParams);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void updateEdgeStripVisibility() {
@@ -1580,30 +1673,53 @@ final class PortalQuickMenuOverlay {
     private final class EdgeSwipeTouchListener implements View.OnTouchListener {
         private float downX;
         private float downY;
+        private long downTimeMs;
+        private float maxTravelPx;
         private boolean triggered;
 
         @Override
         public boolean onTouch(View v, MotionEvent event) {
-            if (!edgeTriggerAllowed || panelVisible) {
+            if (!edgeTriggerAllowed || panelVisible || edgeStripPassingThrough) {
                 return false;
             }
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = event.getRawX();
                     downY = event.getRawY();
+                    downTimeMs = event.getEventTime();
+                    maxTravelPx = 0f;
                     triggered = false;
                     return true;
-                case MotionEvent.ACTION_MOVE:
-                    if (!triggered) {
-                        float dx = downX - event.getRawX();
-                        float dy = Math.abs(event.getRawY() - downY);
-                        if (dx >= dp(36) && dx > dy * 1.25f) {
-                            triggered = true;
-                            showOnMainThread();
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = downX - event.getRawX();
+                    float dy = Math.abs(event.getRawY() - downY);
+                    float dist = (float) Math.hypot(dx, dy);
+                    if (dist > maxTravelPx) {
+                        maxTravelPx = dist;
+                    }
+                    if (!triggered && dx >= dp(32) && dx > dy * 1.25f) {
+                        triggered = true;
+                        showOnMainThread();
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP: {
+                    boolean wasTriggered = triggered;
+                    triggered = false;
+                    if (!wasTriggered) {
+                        float upX = event.getRawX();
+                        float upY = event.getRawY();
+                        long elapsed = Math.max(12L, event.getEventTime() - downTimeMs);
+                        if (maxTravelPx < dp(18)) {
+                            long tapDuration = elapsed >= 350L ? Math.min(elapsed, 600L) : 18L;
+                            forwardGestureThroughEdgeStrip(upX, upY, upX, upY, tapDuration);
+                        } else {
+                            long strokeDuration = Math.min(Math.max(elapsed, 40L), 300L);
+                            forwardGestureThroughEdgeStrip(downX, downY, upX, upY, strokeDuration);
                         }
                     }
                     return true;
-                case MotionEvent.ACTION_UP:
+                }
                 case MotionEvent.ACTION_CANCEL:
                     triggered = false;
                     return true;
