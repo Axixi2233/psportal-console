@@ -1,7 +1,12 @@
 package cn.axi.psportal;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Outline;
@@ -10,10 +15,13 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Log;
@@ -88,6 +96,7 @@ public final class PortalLauncherActivity extends Activity {
     private PortalSystemHelper.AppEntry pendingUninstallApp;
 
     private TextView adbStatusView;
+    private int adbStatusPillBgColor = COLOR_PANEL;
     private TextView storageStatusView;
     private PortalQuickMenuOverlay.WifiIconView headerWifiIcon;
     private TextView headerBatteryText;
@@ -134,6 +143,49 @@ public final class PortalLauncherActivity extends Activity {
     private int wifiPollRemaining;
     private FrameLayout quickMenuHost;
     private PortalQuickMenuOverlay embeddedQuickMenu;
+    private FrameLayout pairingOverlay;
+    private TextView pairingPortBadge;
+    private TextView pairingStatusView;
+    private EditText pairingPortInput;
+    private EditText pairingCodeInput;
+    private TextView pairingNotifBtn;
+    private TextView pairingSettingsBtn;
+    private TextView pairingSubmitBtn;
+    private TextView pairingCloseBtn;
+    private boolean pairingInProgress;
+    private boolean pairingAutoOpenDevSettings;
+    private boolean pairingResultReceiverRegistered;
+    private static final int REQ_POST_NOTIFICATIONS = 4101;
+
+    private final BroadcastReceiver pairingResultReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) {
+                return;
+            }
+            boolean ok = intent.getBooleanExtra(AdbPairingNotificationHelper.EXTRA_SUCCESS, false);
+            String msg = intent.getStringExtra(AdbPairingNotificationHelper.EXTRA_MESSAGE);
+            pairingInProgress = false;
+            if (isPairingModalVisible()) {
+                setPairingStatus(msg != null ? msg : (ok ? "配对成功" : "配对失败"), !ok, ok);
+                updatePairingActionState();
+            }
+            showBanner(msg != null ? msg : (ok ? "无线调试配对成功" : "无线调试配对失败"), !ok);
+            if (ok) {
+                adbPortRediscoverAttempts = 0;
+                restartNsdDiscovery();
+                mainHandler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        refreshAll(false);
+                        if (isPairingModalVisible()) {
+                            hidePairingModal();
+                        }
+                    }
+                }, 900L);
+            }
+        }
+    };
 
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener nsdListener;
@@ -213,6 +265,7 @@ public final class PortalLauncherActivity extends Activity {
     protected void onResume() {
         super.onResume();
         adbPortRediscoverAttempts = 0;
+        registerPairingResultReceiver();
         PortalSystemHelper.addUsbModeStateListener(usbModeStateListener);
         PortalHotkeyService.notifyForegroundPackage(getPackageName());
         PortalSystemHelper.restoreBootState(this, "activity_resume");
@@ -244,6 +297,7 @@ public final class PortalLauncherActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        unregisterPairingResultReceiver();
         PortalSystemHelper.removeUsbModeStateListener(usbModeStateListener);
         if (embeddedQuickMenu != null && embeddedQuickMenu.isVisible()) {
             embeddedQuickMenu.dismissImmediate();
@@ -255,6 +309,8 @@ public final class PortalLauncherActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        unregisterPairingResultReceiver();
+        AdbPairingNotificationHelper.setPortListener(null);
         PortalSystemHelper.removeUsbModeStateListener(usbModeStateListener);
         if (embeddedQuickMenu != null) {
             embeddedQuickMenu.destroy();
@@ -265,6 +321,47 @@ public final class PortalLauncherActivity extends Activity {
         adbExecutor.shutdownNow();
         wifiExecutor.shutdownNow();
         super.onDestroy();
+    }
+
+    private void registerPairingResultReceiver() {
+        if (pairingResultReceiverRegistered) {
+            return;
+        }
+        IntentFilter filter = new IntentFilter(AdbPairingNotificationHelper.ACTION_PAIRING_RESULT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(pairingResultReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(pairingResultReceiver, filter);
+        }
+        pairingResultReceiverRegistered = true;
+    }
+
+    private void unregisterPairingResultReceiver() {
+        if (!pairingResultReceiverRegistered) {
+            return;
+        }
+        try {
+            unregisterReceiver(pairingResultReceiver);
+        } catch (Exception ignored) {
+        }
+        pairingResultReceiverRegistered = false;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            boolean granted = grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            boolean shouldOpenDev = pairingAutoOpenDevSettings;
+            pairingAutoOpenDevSettings = false;
+            if (granted) {
+                startNotificationPairingNow(shouldOpenDev);
+            } else {
+                setPairingStatus("未授予通知权限，请改用下方手动输入端口和配对码", true, false);
+                showBanner("未授予通知权限，可在下方手动输入端口和配对码", true);
+            }
+        }
     }
 
     private boolean isEmbeddedQuickMenuVisible() {
@@ -283,7 +380,7 @@ public final class PortalLauncherActivity extends Activity {
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
         if (ev != null && !isUninstallModalVisible() && !isInstallModalVisible()
-                && !isWifiModalVisible() && !isEmbeddedQuickMenuVisible()) {
+                && !isWifiModalVisible() && !isPairingModalVisible() && !isEmbeddedQuickMenuVisible()) {
             int action = ev.getActionMasked();
             if (action == android.view.MotionEvent.ACTION_DOWN) {
                 int screenW = getResources().getDisplayMetrics().widthPixels;
@@ -318,6 +415,32 @@ public final class PortalLauncherActivity extends Activity {
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
+            if (isPairingModalVisible()) {
+                if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
+                    hidePairingModal();
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN
+                        || code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    View focused = getCurrentFocus();
+                    if (focused == null || !isViewDescendant(focused, pairingOverlay)) {
+                        requestDefaultPairingFocus();
+                        return true;
+                    }
+                    if ((focused == pairingPortInput || focused == pairingCodeInput)
+                            && (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                        return super.dispatchKeyEvent(event);
+                    }
+                    int dir = code == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP
+                            : (code == KeyEvent.KEYCODE_DPAD_DOWN ? View.FOCUS_DOWN
+                            : (code == KeyEvent.KEYCODE_DPAD_LEFT ? View.FOCUS_LEFT : View.FOCUS_RIGHT));
+                    View next = focused.focusSearch(dir);
+                    if (next == null || !isViewDescendant(next, pairingOverlay)) {
+                        return true;
+                    }
+                }
+                return super.dispatchKeyEvent(event);
+            }
             if (isWifiModalVisible()) {
                 if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
                     if (isWifiPasswordPanelVisible()) {
@@ -474,32 +597,43 @@ public final class PortalLauncherActivity extends Activity {
         adbStatusView.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (!PortalSystemHelper.isUsbDeviceModeEnabled()
-                        || PortalSystemHelper.isUsbModeSwitching()) {
+                if (PortalSystemHelper.isUsbModeSwitching()) {
                     return;
                 }
-                showBanner("正在切回手柄模式...", false);
-                PortalSystemHelper.setUsbDeviceModeAsync(
-                        PortalLauncherActivity.this,
-                        false,
-                        new PortalSystemHelper.UsbModeCallback() {
-                            @Override
-                            public void onComplete(
-                                    boolean ok,
-                                    boolean deviceMode,
-                                    boolean configured,
-                                    String message) {
-                                showBanner(message, !ok);
-                                updateTopStatus();
-                            }
-                        });
-                updateTopStatus();
+                if (PortalSystemHelper.isUsbModeSwitchSupported()
+                        && PortalSystemHelper.isUsbDeviceModeEnabled()) {
+                    showBanner("正在切回手柄模式...", false);
+                    PortalSystemHelper.setUsbDeviceModeAsync(
+                            PortalLauncherActivity.this,
+                            false,
+                            new PortalSystemHelper.UsbModeCallback() {
+                                @Override
+                                public void onComplete(
+                                        boolean ok,
+                                        boolean deviceMode,
+                                        boolean configured,
+                                        String message) {
+                                    showBanner(message, !ok);
+                                    updateTopStatus();
+                                }
+                            });
+                    updateTopStatus();
+                    return;
+                }
+                showPairingModal();
             }
         });
-        adbStatusView.setClickable(false);
-        adbStatusView.setFocusable(false);
-        adbStatusView.setFocusableInTouchMode(false);
+        adbStatusView.setClickable(true);
+        adbStatusView.setFocusable(true);
         adbStatusView.setDefaultFocusHighlightEnabled(false);
+        adbStatusView.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(hasFocus
+                        ? makeGlassRect(COLOR_CARD_FOCUSED, dp(14), true)
+                        : LiquidGlassDrawable.floatingPill(adbStatusPillBgColor, dp(14)));
+            }
+        });
         LinearLayout.LayoutParams adbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         adbLp.leftMargin = dp(14);
@@ -794,6 +928,11 @@ public final class PortalLauncherActivity extends Activity {
         root.addView(wifiOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // 5b3. Embedded Wireless Debugging Pairing Modal (Android 13+ TLS pairing code)
+        pairingOverlay = buildPairingOverlay();
+        root.addView(pairingOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         // 5c. Embedded Quick Menu fallback host (works even when AccessibilityService is unbound / ungranted)
         quickMenuHost = new FrameLayout(this);
         quickMenuHost.setVisibility(View.GONE);
@@ -1037,7 +1176,7 @@ public final class PortalLauncherActivity extends Activity {
         String statusText;
         int badgeBg;
         int badgeText;
-        boolean allowTapSwitchBack = false;
+        boolean allowTap = !usbSwitching;
         if (usbSwitching) {
             statusText = "USB 模式切换中...";
             badgeBg = Color.parseColor("#1EFFFFFF");
@@ -1049,34 +1188,43 @@ public final class PortalLauncherActivity extends Activity {
                     : "USB 有线ADB  •  手柄暂断 · 点此切回";
             badgeBg = Color.parseColor("#24F59E0B");
             badgeText = Color.parseColor("#FCD34D");
-            allowTapSwitchBack = true;
         } else if (wifiAdb && effectiveTlsPort > 0 && ip != null) {
-            statusText = "无线ADB  " + ip + ":" + effectiveTlsPort
-                    + (localAdbAuthorized ? "  •  已就绪" : "");
-            badgeBg = Color.parseColor("#1834D399");
-            badgeText = COLOR_ACCENT_GREEN;
+            if (localAdbAuthorized) {
+                statusText = "无线ADB  " + ip + ":" + effectiveTlsPort + "  •  已就绪";
+                badgeBg = Color.parseColor("#1834D399");
+                badgeText = COLOR_ACCENT_GREEN;
+            } else {
+                statusText = "无线ADB  " + ip + ":" + effectiveTlsPort + "  •  点此配对";
+                badgeBg = Color.parseColor("#24F59E0B");
+                badgeText = Color.parseColor("#FCD34D");
+            }
         } else if (effectiveTcpPort > 0 && ip != null) {
             statusText = "ADB  " + ip + ":" + effectiveTcpPort;
             badgeBg = Color.parseColor("#1834D399");
             badgeText = COLOR_ACCENT_GREEN;
         } else if (wifiAdb && ip != null) {
-            statusText = "无线ADB已开  " + ip + " (等待端口)";
-            badgeBg = Color.parseColor("#1AFFFFFF");
-            badgeText = COLOR_TEXT_PRIMARY;
+            statusText = "无线ADB已开  " + ip + " · 点此配对";
+            badgeBg = Color.parseColor("#24F59E0B");
+            badgeText = Color.parseColor("#FCD34D");
         } else if (ip != null) {
-            statusText = "Wi-Fi  " + ip + "  •  无线ADB未开";
+            statusText = "Wi-Fi  " + ip + "  •  无线ADB未开 · 点此配对";
             badgeBg = COLOR_PANEL;
             badgeText = COLOR_TEXT_SECONDARY;
         } else {
             statusText = "Wi-Fi 未连接";
             badgeBg = COLOR_PANEL;
             badgeText = COLOR_TEXT_SECONDARY;
+            allowTap = false;
         }
 
+        adbStatusPillBgColor = badgeBg;
         adbStatusView.setText(statusText);
         adbStatusView.setTextColor(badgeText);
-        adbStatusView.setClickable(allowTapSwitchBack);
-        adbStatusView.setBackground(LiquidGlassDrawable.floatingPill(badgeBg, dp(14)));
+        adbStatusView.setClickable(allowTap);
+        adbStatusView.setFocusable(allowTap);
+        adbStatusView.setBackground(adbStatusView.hasFocus() && allowTap
+                ? makeGlassRect(COLOR_CARD_FOCUSED, dp(14), true)
+                : LiquidGlassDrawable.floatingPill(badgeBg, dp(14)));
 
         String storage = PortalSystemHelper.getStorageText();
         if (storageStatusView != null) {
@@ -1417,7 +1565,15 @@ public final class PortalLauncherActivity extends Activity {
     private void stopAllApps() {
         final int tlsPort = getEffectiveTlsPort();
         if (tlsPort <= 0) {
-            showBanner("请先开启无线 ADB 以清理后台应用", true);
+            showBanner("本机无线 ADB 尚未配对，请先完成配对", true);
+            if (PortalSystemHelper.getWifiIpAddress(this) != null) {
+                showPairingModal();
+            }
+            return;
+        }
+        if (!localAdbAuthorized && parsePort(PortalSystemHelper.getSystemProperty("service.adb.tcp.port")) <= 0) {
+            showBanner("本机无线 ADB 未授权，请先配对", true);
+            showPairingModal();
             return;
         }
         final List<String> targets = new ArrayList<>();
@@ -1644,8 +1800,10 @@ public final class PortalLauncherActivity extends Activity {
             showBanner("请先连接 Wi-Fi 再使用无线安装", true);
             return;
         }
-        if (getEffectiveTlsPort() <= 0) {
-            showBanner("请先在快捷侧边栏开启无线 ADB 并等待就绪", true);
+        if (getEffectiveTlsPort() <= 0 || (!localAdbAuthorized
+                && parsePort(PortalSystemHelper.getSystemProperty("service.adb.tcp.port")) <= 0)) {
+            showBanner("本机无线 ADB 尚未配对，请先完成无线调试配对", true);
+            showPairingModal();
             return;
         }
 
@@ -2855,6 +3013,384 @@ public final class PortalLauncherActivity extends Activity {
             d.setStroke(strokePx, strokeColor);
         }
         return d;
+    }
+
+    private FrameLayout buildPairingOverlay() {
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setBackgroundColor(Color.parseColor("#B8050912"));
+        scrim.setClickable(true);
+        scrim.setVisibility(View.GONE);
+        scrim.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hidePairingModal();
+            }
+        });
+        scrim.setFocusable(false);
+        scrim.setFocusableInTouchMode(false);
+        scrim.setDefaultFocusHighlightEnabled(false);
+
+        LinearLayout dialog = new LinearLayout(this);
+        dialog.setOrientation(LinearLayout.VERTICAL);
+        dialog.setPadding(dp(24), dp(20), dp(24), dp(20));
+        dialog.setClickable(true);
+        dialog.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+            }
+        });
+        dialog.setFocusable(false);
+        dialog.setFocusableInTouchMode(false);
+        dialog.setDefaultFocusHighlightEnabled(false);
+        dialog.setBackground(LiquidGlassDrawable.floatingPill(Color.parseColor("#EB181A1F"), dp(20)));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView titleView = new TextView(this);
+        titleView.setText("无线调试配对");
+        titleView.setTextColor(COLOR_TEXT_PRIMARY);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleRow.addView(titleView, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        pairingPortBadge = new TextView(this);
+        pairingPortBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        pairingPortBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        pairingPortBadge.setText("等待系统配对端口...");
+        pairingPortBadge.setTextColor(COLOR_TEXT_SECONDARY);
+        pairingPortBadge.setBackground(LiquidGlassDrawable.floatingPill(COLOR_PANEL, dp(12)));
+        titleRow.addView(pairingPortBadge, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        dialog.addView(titleRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView guideView = new TextView(this);
+        guideView.setText("推荐：点下方绿色按钮（会发一条配对通知并自动打开开发者选项）→ 进入「无线调试 → 使用配对码配对」，无需切回，直接下拉通知栏输入 6 位配对码即可。");
+        guideView.setTextColor(COLOR_TEXT_SECONDARY);
+        guideView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        guideView.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams guideLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        guideLp.topMargin = dp(8);
+        dialog.addView(guideView, guideLp);
+
+        // Quick action buttons row: Notification Pairing + Open Developer Options
+        LinearLayout quickRow = new LinearLayout(this);
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        quickRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams quickRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        quickRowLp.topMargin = dp(14);
+
+        pairingNotifBtn = buildPairingButton("发通知并打开开发者选项（推荐）", Color.parseColor("#2434D399"), COLOR_ACCENT_GREEN, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startNotificationPairing(true);
+            }
+        });
+        LinearLayout.LayoutParams notifLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f);
+        notifLp.rightMargin = dp(10);
+        quickRow.addView(pairingNotifBtn, notifLp);
+
+        pairingSettingsBtn = buildPairingButton("仅发配对通知", COLOR_CARD, COLOR_TEXT_PRIMARY, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startNotificationPairing(false);
+            }
+        });
+        quickRow.addView(pairingSettingsBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
+        dialog.addView(quickRow, quickRowLp);
+
+        // Manual input fallback row
+        TextView manualLabel = new TextView(this);
+        manualLabel.setText("或手动输入配对端口与 6 位配对码（分屏/其他方式获取时使用）：");
+        manualLabel.setTextColor(COLOR_TEXT_TERTIARY);
+        manualLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        LinearLayout.LayoutParams mlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlLp.topMargin = dp(14);
+        dialog.addView(manualLabel, mlLp);
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams inputRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        inputRowLp.topMargin = dp(8);
+
+        pairingPortInput = buildPairingInput("配对端口（如 39123）", 5);
+        LinearLayout.LayoutParams portInLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        portInLp.rightMargin = dp(10);
+        inputRow.addView(pairingPortInput, portInLp);
+
+        pairingCodeInput = buildPairingInput("6 位配对码", 6);
+        pairingCodeInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        pairingCodeInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    submitManualPairing();
+                    return true;
+                }
+                return false;
+            }
+        });
+        inputRow.addView(pairingCodeInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dialog.addView(inputRow, inputRowLp);
+
+        pairingStatusView = new TextView(this);
+        pairingStatusView.setTextColor(COLOR_TEXT_SECONDARY);
+        pairingStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        pairingStatusView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = dp(10);
+        dialog.addView(pairingStatusView, stLp);
+
+        LinearLayout footerRow = new LinearLayout(this);
+        footerRow.setOrientation(LinearLayout.HORIZONTAL);
+        footerRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        footerLp.topMargin = dp(14);
+
+        pairingCloseBtn = buildPairingButton("关闭", COLOR_PANEL, COLOR_TEXT_SECONDARY, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hidePairingModal();
+            }
+        });
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        closeLp.rightMargin = dp(10);
+        footerRow.addView(pairingCloseBtn, closeLp);
+
+        pairingSubmitBtn = buildPairingButton("立即配对", Color.parseColor("#24FFFFFF"), COLOR_TEXT_PRIMARY, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                submitManualPairing();
+            }
+        });
+        footerRow.addView(pairingSubmitBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        dialog.addView(footerRow, footerLp);
+
+        FrameLayout.LayoutParams dlgLp = new FrameLayout.LayoutParams(
+                dp(640), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        dlgLp.topMargin = dp(36);
+        scrim.addView(dialog, dlgLp);
+        return scrim;
+    }
+
+    private EditText buildPairingInput(String hint, int maxLen) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setHintTextColor(COLOR_TEXT_TERTIARY);
+        et.setTextColor(COLOR_TEXT_PRIMARY);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        et.setSingleLine(true);
+        et.setInputType(InputType.TYPE_CLASS_NUMBER);
+        et.setFilters(new InputFilter[]{new InputFilter.LengthFilter(maxLen)});
+        et.setPadding(dp(14), dp(10), dp(14), dp(10));
+        et.setBackground(makeRoundedRect(Color.parseColor("#1AFFFFFF"), COLOR_BORDER, dp(1), dp(12)));
+        et.setDefaultFocusHighlightEnabled(false);
+        et.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(makeRoundedRect(
+                        hasFocus ? Color.parseColor("#24FFFFFF") : Color.parseColor("#1AFFFFFF"),
+                        hasFocus ? COLOR_BORDER_FOCUSED : COLOR_BORDER,
+                        dp(1), dp(12)));
+            }
+        });
+        return et;
+    }
+
+    private TextView buildPairingButton(String label, final int bgColor, int textColor, View.OnClickListener listener) {
+        TextView btn = new TextView(this);
+        btn.setText(label);
+        btn.setTextColor(textColor);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(dp(18), dp(10), dp(18), dp(10));
+        btn.setClickable(true);
+        btn.setFocusable(true);
+        btn.setDefaultFocusHighlightEnabled(false);
+        btn.setBackground(LiquidGlassDrawable.subtleCard(bgColor, dp(14)));
+        btn.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(hasFocus
+                        ? makeGlassRect(COLOR_CARD_FOCUSED, dp(14), true)
+                        : LiquidGlassDrawable.subtleCard(bgColor, dp(14)));
+            }
+        });
+        btn.setOnClickListener(listener);
+        return btn;
+    }
+
+    private boolean isPairingModalVisible() {
+        return pairingOverlay != null && pairingOverlay.getVisibility() == View.VISIBLE;
+    }
+
+    private void requestDefaultPairingFocus() {
+        if (pairingNotifBtn != null) {
+            pairingNotifBtn.requestFocus();
+        }
+    }
+
+    private void showPairingModal() {
+        if (pairingOverlay == null) {
+            return;
+        }
+        pairingInProgress = false;
+        pairingCodeInput.setText("");
+        if (localAdbAuthorized) {
+            int p = getEffectiveTlsPort();
+            setPairingStatus("当前本机无线 ADB 已就绪" + (p > 0 ? ("（端口 " + p + "）") : "") + "，如需重新配对可继续操作", false, true);
+        } else {
+            pairingStatusView.setVisibility(View.GONE);
+        }
+        updatePairingPortUi(AdbPairingNotificationHelper.getDiscoveredPairingPort());
+        updatePairingActionState();
+        AdbPairingNotificationHelper.setPortListener(new AdbPairingNotificationHelper.PairingPortListener() {
+            @Override
+            public void onPairingPortChanged(final int port) {
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isFinishing() && !isDestroyed()) {
+                            updatePairingPortUi(port);
+                        }
+                    }
+                });
+            }
+        });
+        AdbPairingNotificationHelper.startPairingDiscovery(this, false);
+        pairingOverlay.setVisibility(View.VISIBLE);
+        requestDefaultPairingFocus();
+    }
+
+    private void hidePairingModal() {
+        if (pairingOverlay == null) {
+            return;
+        }
+        hideSoftKeyboard(pairingCodeInput);
+        hideSoftKeyboard(pairingPortInput);
+        pairingOverlay.setVisibility(View.GONE);
+    }
+
+    private void hideSoftKeyboard(View target) {
+        if (target == null) {
+            return;
+        }
+        try {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void updatePairingPortUi(int port) {
+        if (pairingPortBadge == null) {
+            return;
+        }
+        if (port > 0) {
+            pairingPortBadge.setText("已发现配对端口 " + port);
+            pairingPortBadge.setTextColor(COLOR_ACCENT_GREEN);
+            pairingPortBadge.setBackground(LiquidGlassDrawable.floatingPill(Color.parseColor("#1834D399"), dp(12)));
+            if (pairingPortInput != null && TextUtils.isEmpty(pairingPortInput.getText())) {
+                pairingPortInput.setText(String.valueOf(port));
+            }
+        } else {
+            pairingPortBadge.setText("等待系统配对端口...");
+            pairingPortBadge.setTextColor(COLOR_TEXT_SECONDARY);
+            pairingPortBadge.setBackground(LiquidGlassDrawable.floatingPill(COLOR_PANEL, dp(12)));
+        }
+    }
+
+    private void updatePairingActionState() {
+        if (pairingSubmitBtn != null) {
+            pairingSubmitBtn.setEnabled(!pairingInProgress);
+            pairingSubmitBtn.setText(pairingInProgress ? "配对中..." : "立即配对");
+        }
+    }
+
+    private void setPairingStatus(String msg, boolean isError, boolean isSuccess) {
+        if (pairingStatusView == null) {
+            return;
+        }
+        pairingStatusView.setText(msg);
+        pairingStatusView.setTextColor(isError ? COLOR_ACCENT_RED
+                : (isSuccess ? COLOR_ACCENT_GREEN : COLOR_TEXT_PRIMARY));
+        pairingStatusView.setVisibility(View.VISIBLE);
+    }
+
+    private void startNotificationPairing(boolean openDevSettings) {
+        Log.i(TAG, "User triggered notification pairing (openDevSettings=" + openDevSettings + ")");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            pairingAutoOpenDevSettings = openDevSettings;
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIFICATIONS);
+            return;
+        }
+        startNotificationPairingNow(openDevSettings);
+    }
+
+    private void startNotificationPairingNow(boolean openDevSettings) {
+        AdbPairingNotificationHelper.startPairingDiscovery(this, true);
+        setPairingStatus("配对通知已发送到通知栏！进入「无线调试 → 使用配对码配对」后，直接下拉通知栏输入 6 位码即可。", false, true);
+        showBanner("配对通知已发送到通知栏", false);
+        if (openDevSettings) {
+            openDeveloperSettings();
+        }
+    }
+
+    private void openDeveloperSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(fallback);
+            } catch (Exception ex) {
+                setPairingStatus("当前系统未包含系统设置应用，无法直接跳转", true, false);
+            }
+        }
+    }
+
+    private void submitManualPairing() {
+        if (pairingInProgress) {
+            return;
+        }
+        String portStr = pairingPortInput != null ? pairingPortInput.getText().toString().trim() : "";
+        String codeStr = pairingCodeInput != null ? pairingCodeInput.getText().toString().trim() : "";
+        int port = parsePort(portStr);
+        if (port <= 0) {
+            port = AdbPairingNotificationHelper.getDiscoveredPairingPort();
+        }
+        if (port <= 0) {
+            setPairingStatus("请填写 5 位配对端口（或先打开系统「使用配对码配对」自动获取）", true, false);
+            return;
+        }
+        if (codeStr.length() < 6) {
+            setPairingStatus("请输入完整的 6 位配对码", true, false);
+            return;
+        }
+        hideSoftKeyboard(pairingCodeInput);
+        pairingInProgress = true;
+        updatePairingActionState();
+        setPairingStatus("正在连接配对端口 " + port + " 并验证配对码...", false, false);
+        AdbPairingNotificationHelper.runPairingAsync(this, port, codeStr, false);
     }
 
     private int dp(int value) {
