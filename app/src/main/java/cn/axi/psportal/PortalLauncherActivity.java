@@ -65,6 +65,7 @@ public final class PortalLauncherActivity extends Activity {
     private static final String ADB_TLS_SERVICE_TYPE = "_adb-tls-connect._tcp.";
     private static final String EXTRA_TRIGGER_TCP_PAIR = "trigger_tcp_pair";
     static final String EXTRA_OPEN_WIFI_MODAL = "open_wifi_modal";
+    static final String EXTRA_OPEN_TOUCHPAD_MODAL = "open_touchpad_modal";
     private static final long DOUBLE_BACK_MS = 2000L;
     private static final long STATUS_CLOCK_INTERVAL_MS = 15_000L;
 
@@ -155,6 +156,14 @@ public final class PortalLauncherActivity extends Activity {
     private boolean pairingInProgress;
     private boolean pairingAutoOpenDevSettings;
     private boolean pairingResultReceiverRegistered;
+    private FrameLayout touchpadOverlay;
+    private UsbTouchpadView usbTouchpadView;
+    private TextView touchpadStatusPill;
+    private TextView touchpadSensBtn;
+    private UsbHidTouchpadBridge usbHidBridge;
+    private int touchpadHeldButtons;
+    private static final float[] TOUCHPAD_SENS_STEPS = new float[]{1.0f, 1.5f, 2.0f, 2.5f};
+    private int touchpadSensIndex = 1;
     private static final int REQ_POST_NOTIFICATIONS = 4101;
 
     private final BroadcastReceiver pairingResultReceiver = new BroadcastReceiver() {
@@ -315,6 +324,10 @@ public final class PortalLauncherActivity extends Activity {
         if (embeddedQuickMenu != null) {
             embeddedQuickMenu.destroy();
         }
+        if (usbHidBridge != null) {
+            usbHidBridge.destroy();
+            usbHidBridge = null;
+        }
         stopApkWebServer();
         stopNsdDiscovery();
         mainHandler.removeCallbacksAndMessages(null);
@@ -380,7 +393,8 @@ public final class PortalLauncherActivity extends Activity {
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
         if (ev != null && !isUninstallModalVisible() && !isInstallModalVisible()
-                && !isWifiModalVisible() && !isPairingModalVisible() && !isEmbeddedQuickMenuVisible()) {
+                && !isWifiModalVisible() && !isPairingModalVisible()
+                && !isTouchpadModalVisible() && !isEmbeddedQuickMenuVisible()) {
             int action = ev.getActionMasked();
             if (action == android.view.MotionEvent.ACTION_DOWN) {
                 int screenW = getResources().getDisplayMetrics().widthPixels;
@@ -415,6 +429,13 @@ public final class PortalLauncherActivity extends Activity {
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
+            if (isTouchpadModalVisible()) {
+                if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
+                    hideTouchpadModal();
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
             if (isPairingModalVisible()) {
                 if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
                     hidePairingModal();
@@ -702,6 +723,18 @@ public final class PortalLauncherActivity extends Activity {
         header.addView(statusCapsule, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        FrameLayout touchpadBtn = createHeaderIconButton(
+                PortalQuickMenuOverlay.PsIconView.ICON_TOUCHPAD,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showTouchpadModal();
+                    }
+                });
+        LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        tpLp.leftMargin = dp(10);
+        header.addView(touchpadBtn, tpLp);
+
         FrameLayout quickMenuBtn = createHeaderIconButton(
                 PortalQuickMenuOverlay.PsIconView.ICON_SLIDERS,
                 new View.OnClickListener() {
@@ -933,6 +966,11 @@ public final class PortalLauncherActivity extends Activity {
         root.addView(pairingOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // 5b4. Embedded Official-Style USB-C PC Touchpad Overlay (/dev/hidg0)
+        touchpadOverlay = buildTouchpadOverlay();
+        root.addView(touchpadOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         // 5c. Embedded Quick Menu fallback host (works even when AccessibilityService is unbound / ungranted)
         quickMenuHost = new FrameLayout(this);
         quickMenuHost.setVisibility(View.GONE);
@@ -956,6 +994,11 @@ public final class PortalLauncherActivity extends Activity {
                     @Override
                     public void onOpenWifiManager() {
                         showWifiModal();
+                    }
+
+                    @Override
+                    public void onOpenTouchpad() {
+                        showTouchpadModal();
                     }
                 });
 
@@ -1900,6 +1943,18 @@ public final class PortalLauncherActivity extends Activity {
                 public void run() {
                     if (!isFinishing() && !isDestroyed()) {
                         showWifiModal();
+                    }
+                }
+            });
+            return;
+        }
+        if (intent != null && intent.getBooleanExtra(EXTRA_OPEN_TOUCHPAD_MODAL, false)) {
+            intent.removeExtra(EXTRA_OPEN_TOUCHPAD_MODAL);
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showTouchpadModal();
                     }
                 }
             });
@@ -3391,6 +3446,331 @@ public final class PortalLauncherActivity extends Activity {
         updatePairingActionState();
         setPairingStatus("正在连接配对端口 " + port + " 并验证配对码...", false, false);
         AdbPairingNotificationHelper.runPairingAsync(this, port, codeStr, false);
+    }
+
+    private FrameLayout buildTouchpadOverlay() {
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setBackground(LiquidGlassDrawable.ambientBackdrop());
+        scrim.setClickable(true);
+        scrim.setVisibility(View.GONE);
+        scrim.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+            }
+        });
+        scrim.setFocusable(false);
+        scrim.setFocusableInTouchMode(false);
+        scrim.setDefaultFocusHighlightEnabled(false);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(24), dp(16), dp(24), dp(16));
+
+        // Top floating header
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView title = new TextView(this);
+        title.setText("USB 触控板");
+        title.setTextColor(COLOR_TEXT_PRIMARY);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        topBar.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        touchpadStatusPill = new TextView(this);
+        touchpadStatusPill.setText("准备中...");
+        touchpadStatusPill.setTextColor(COLOR_TEXT_SECONDARY);
+        touchpadStatusPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        touchpadStatusPill.setPadding(dp(12), dp(5), dp(12), dp(5));
+        touchpadStatusPill.setBackground(LiquidGlassDrawable.floatingPill(COLOR_PANEL, dp(14)));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.leftMargin = dp(14);
+        topBar.addView(touchpadStatusPill, stLp);
+
+        topBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView reconnectBtn = buildPairingButton("重连", COLOR_PANEL, COLOR_TEXT_PRIMARY, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (usbHidBridge != null) {
+                    usbHidBridge.stop();
+                    usbHidBridge.start();
+                }
+            }
+        });
+        LinearLayout.LayoutParams rcLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rcLp.rightMargin = dp(8);
+        topBar.addView(reconnectBtn, rcLp);
+
+        touchpadSensBtn = buildPairingButton("灵敏度 1.5x", COLOR_PANEL, COLOR_TEXT_PRIMARY, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                touchpadSensIndex = (touchpadSensIndex + 1) % TOUCHPAD_SENS_STEPS.length;
+                float s = TOUCHPAD_SENS_STEPS[touchpadSensIndex];
+                if (usbTouchpadView != null) {
+                    usbTouchpadView.setSensitivity(s);
+                }
+                touchpadSensBtn.setText("灵敏度 " + s + "x");
+            }
+        });
+        LinearLayout.LayoutParams sensLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sensLp.rightMargin = dp(8);
+        topBar.addView(touchpadSensBtn, sensLp);
+
+        TextView closeBtn = buildPairingButton("关闭", COLOR_CARD, COLOR_TEXT_PRIMARY, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideTouchpadModal();
+            }
+        });
+        topBar.addView(closeBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        col.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Center official-style Obsidian Liquid Glass Touchpad Surface
+        usbTouchpadView = new UsbTouchpadView(this, new UsbTouchpadView.Listener() {
+            @Override
+            public void onMove(int dx, int dy) {
+                if (usbHidBridge != null) {
+                    usbHidBridge.sendMove(dx, dy);
+                }
+            }
+
+            @Override
+            public void onWheel(int delta) {
+                if (usbHidBridge != null) {
+                    usbHidBridge.sendWheel(delta);
+                }
+            }
+
+            @Override
+            public void onClick(int buttonBit) {
+                if (usbHidBridge != null) {
+                    usbHidBridge.sendClick(buttonBit);
+                }
+            }
+
+            @Override
+            public void onDragStateChanged(boolean leftHeld) {
+                if (leftHeld) {
+                    touchpadHeldButtons |= UsbTouchpadView.BTN_LEFT;
+                } else {
+                    touchpadHeldButtons &= ~UsbTouchpadView.BTN_LEFT;
+                }
+                if (usbHidBridge != null) {
+                    usbHidBridge.setButtons(touchpadHeldButtons);
+                }
+            }
+        });
+        LinearLayout.LayoutParams padLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        padLp.topMargin = dp(12);
+        padLp.bottomMargin = dp(10);
+        col.addView(usbTouchpadView, padLp);
+
+        // PC Game shortcut key pill row (HID Keyboard Report ID 2: map/menu/Steam-bindable keys)
+        LinearLayout keyRow = new LinearLayout(this);
+        keyRow.setOrientation(LinearLayout.HORIZONTAL);
+        keyRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        keyRow.addView(buildTouchpadShortcutKey("Tab 菜单", 0, UsbHidTouchpadBridge.KEY_TAB), shortcutKeyLp(true));
+        keyRow.addView(buildTouchpadShortcutKey("M 地图", 0, UsbHidTouchpadBridge.KEY_M), shortcutKeyLp(true));
+        keyRow.addView(buildTouchpadShortcutKey("Esc", 0, UsbHidTouchpadBridge.KEY_ESC), shortcutKeyLp(true));
+        keyRow.addView(buildTouchpadShortcutKey("BackSpace", 0, UsbHidTouchpadBridge.KEY_BACKSPACE), shortcutKeyLp(true));
+        keyRow.addView(buildTouchpadShortcutKey("F13 触控板", 0, UsbHidTouchpadBridge.KEY_F13), shortcutKeyLp(true));
+        keyRow.addView(buildTouchpadShortcutKey("Alt+Tab", UsbHidTouchpadBridge.MOD_LEFT_ALT, UsbHidTouchpadBridge.KEY_TAB), shortcutKeyLp(false));
+
+        LinearLayout.LayoutParams keyRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        keyRowLp.bottomMargin = dp(10);
+        col.addView(keyRow, keyRowLp);
+
+        // Bottom physical-style mouse button strip (Left / Middle / Right) + gesture hints
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView leftBtn = buildTouchpadMouseButton("左键", UsbTouchpadView.BTN_LEFT);
+        LinearLayout.LayoutParams lbLp = new LinearLayout.LayoutParams(0, dp(48), 1.4f);
+        lbLp.rightMargin = dp(10);
+        btnRow.addView(leftBtn, lbLp);
+
+        TextView midBtn = buildTouchpadMouseButton("中键", UsbTouchpadView.BTN_MIDDLE);
+        LinearLayout.LayoutParams mbLp = new LinearLayout.LayoutParams(0, dp(48), 0.7f);
+        mbLp.rightMargin = dp(10);
+        btnRow.addView(midBtn, mbLp);
+
+        TextView rightBtn = buildTouchpadMouseButton("右键", UsbTouchpadView.BTN_RIGHT);
+        btnRow.addView(rightBtn, new LinearLayout.LayoutParams(0, dp(48), 1.4f));
+
+        col.addView(btnRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView hint = new TextView(this);
+        hint.setText("单指移动 / 轻点左键   •   双击按住拖拽   •   双指轻点右键 / 上下滚轮   •   三指中键");
+        hint.setTextColor(COLOR_TEXT_SECONDARY);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        hint.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hLp.topMargin = dp(8);
+        col.addView(hint, hLp);
+
+        scrim.addView(col, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        return scrim;
+    }
+
+    private LinearLayout.LayoutParams shortcutKeyLp(boolean addRightMargin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        if (addRightMargin) {
+            lp.rightMargin = dp(8);
+        }
+        return lp;
+    }
+
+    private TextView buildTouchpadShortcutKey(String label, final int modifiers, final int hidUsage) {
+        final TextView btn = new TextView(this);
+        btn.setText(label);
+        btn.setTextColor(COLOR_TEXT_PRIMARY);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setGravity(Gravity.CENTER);
+        btn.setFocusable(false);
+        btn.setDefaultFocusHighlightEnabled(false);
+        btn.setBackground(LiquidGlassDrawable.floatingPill(COLOR_PANEL, dp(14)));
+        btn.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent ev) {
+                int act = ev.getActionMasked();
+                if (act == android.view.MotionEvent.ACTION_DOWN) {
+                    btn.setBackground(makeGlassRect(COLOR_CARD_FOCUSED, dp(14), true));
+                    if (usbHidBridge != null) {
+                        usbHidBridge.sendKeyTap(modifiers, hidUsage);
+                    }
+                    return true;
+                } else if (act == android.view.MotionEvent.ACTION_UP
+                        || act == android.view.MotionEvent.ACTION_CANCEL) {
+                    btn.setBackground(LiquidGlassDrawable.floatingPill(COLOR_PANEL, dp(14)));
+                    return true;
+                }
+                return false;
+            }
+        });
+        return btn;
+    }
+
+    private TextView buildTouchpadMouseButton(String label, final int buttonBit) {
+        final TextView btn = new TextView(this);
+        btn.setText(label);
+        btn.setTextColor(COLOR_TEXT_PRIMARY);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setGravity(Gravity.CENTER);
+        btn.setFocusable(false);
+        btn.setDefaultFocusHighlightEnabled(false);
+        btn.setBackground(LiquidGlassDrawable.subtleCard(COLOR_CARD, dp(16)));
+        btn.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent ev) {
+                int act = ev.getActionMasked();
+                if (act == android.view.MotionEvent.ACTION_DOWN) {
+                    btn.setBackground(makeGlassRect(COLOR_CARD_FOCUSED, dp(16), true));
+                    touchpadHeldButtons |= buttonBit;
+                    if (usbHidBridge != null) {
+                        usbHidBridge.setButtons(touchpadHeldButtons);
+                    }
+                    return true;
+                } else if (act == android.view.MotionEvent.ACTION_UP
+                        || act == android.view.MotionEvent.ACTION_CANCEL) {
+                    btn.setBackground(LiquidGlassDrawable.subtleCard(COLOR_CARD, dp(16)));
+                    touchpadHeldButtons &= ~buttonBit;
+                    if (usbHidBridge != null) {
+                        usbHidBridge.setButtons(touchpadHeldButtons);
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+        return btn;
+    }
+
+    private boolean isTouchpadModalVisible() {
+        return touchpadOverlay != null && touchpadOverlay.getVisibility() == View.VISIBLE;
+    }
+
+    private void showTouchpadModal() {
+        if (touchpadOverlay == null) {
+            return;
+        }
+        touchpadHeldButtons = 0;
+        if (usbHidBridge == null) {
+            usbHidBridge = new UsbHidTouchpadBridge(
+                    this,
+                    new UsbHidTouchpadBridge.PortProvider() {
+                        @Override
+                        public int getPort() {
+                            return getEffectiveTlsPort();
+                        }
+
+                        @Override
+                        public void requestRediscover() {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!isFinishing() && !isDestroyed()) {
+                                        restartNsdDiscovery();
+                                    }
+                                }
+                            });
+                        }
+                    },
+                    new UsbHidTouchpadBridge.StatusListener() {
+                        @Override
+                        public void onStatus(boolean ready, boolean error, String text) {
+                            if (touchpadStatusPill == null) {
+                                return;
+                            }
+                            touchpadStatusPill.setText(text);
+                            if (ready) {
+                                touchpadStatusPill.setTextColor(COLOR_ACCENT_GREEN);
+                                touchpadStatusPill.setBackground(
+                                        LiquidGlassDrawable.floatingPill(Color.parseColor("#1834D399"), dp(14)));
+                            } else if (error) {
+                                touchpadStatusPill.setTextColor(COLOR_ACCENT_RED);
+                                touchpadStatusPill.setBackground(
+                                        LiquidGlassDrawable.floatingPill(COLOR_ACCENT_RED_BG, dp(14)));
+                            } else {
+                                touchpadStatusPill.setTextColor(Color.parseColor("#FCD34D"));
+                                touchpadStatusPill.setBackground(
+                                        LiquidGlassDrawable.floatingPill(Color.parseColor("#24F59E0B"), dp(14)));
+                            }
+                        }
+                    });
+        }
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        touchpadOverlay.setVisibility(View.VISIBLE);
+        usbHidBridge.start();
+    }
+
+    private void hideTouchpadModal() {
+        if (touchpadOverlay == null) {
+            return;
+        }
+        touchpadHeldButtons = 0;
+        if (usbHidBridge != null) {
+            usbHidBridge.stop();
+        }
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        touchpadOverlay.setVisibility(View.GONE);
     }
 
     private int dp(int value) {

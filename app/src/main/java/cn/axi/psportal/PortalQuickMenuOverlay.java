@@ -1,6 +1,7 @@
 package cn.axi.psportal;
 
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -10,8 +11,10 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
@@ -63,6 +66,7 @@ final class PortalQuickMenuOverlay {
         void onNotice(String message, boolean isError);
         void onStateChanged();
         void onOpenWifiManager();
+        void onOpenTouchpad();
     }
 
     private final Context appContext;
@@ -741,6 +745,32 @@ final class PortalQuickMenuOverlay {
         usbModeRow.setVisibility(PortalSystemHelper.isUsbModeSwitchSupported() ? View.VISIBLE : View.GONE);
         cards.addView(usbModeCard, cardMargins());
 
+        // Card 4c: USB-C PC Touchpad (uses Linux USB Gadget HID /dev/hidg0)
+        LinearLayout touchpadCard = createActionCardWithValue(
+                PsIconView.ICON_TOUCHPAD,
+                "USB 触控板",
+                COLOR_TEXT_MUTED,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        dismissImmediate();
+                        if (fallbackCallback != null) {
+                            fallbackCallback.onOpenTouchpad();
+                        } else {
+                            try {
+                                Intent intent = new Intent(appContext, PortalLauncherActivity.class);
+                                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                                intent.putExtra(PortalLauncherActivity.EXTRA_OPEN_TOUCHPAD_MODAL, true);
+                                appContext.startActivity(intent);
+                            } catch (Exception e) {
+                                notifyUser("无法打开 USB 触控板", true);
+                            }
+                        }
+                    }
+                });
+        ((TextView) touchpadCard.getTag()).setText("连 PC 控鼠标");
+        cards.addView(touchpadCard, cardMargins());
+
         // Card 5: Screen timeout toggle
         LinearLayout timeoutCard = createActionCardWithValue(
                 PsIconView.ICON_CLOCK,
@@ -814,26 +844,47 @@ final class PortalQuickMenuOverlay {
         });
         cards.addView(lockCard, cardMargins());
 
-        // Card 8: Native PS Portal UI / Settings (aligned with native Gear "设定" card)
-        View nativeCard = createActionCard(PsIconView.ICON_GEAR, "设定 / 原生界面", null, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                dismissImmediate();
-                PortalSystemHelper.launchStockHome(appContext);
-            }
-        });
-        cards.addView(nativeCard, cardMargins());
+        // Card 8: Native PS Portal UI (Android 13 stock) or Android System Settings (Android 15+)
+        final boolean isAndroid15Plus = Build.VERSION.SDK_INT >= 35;
+        View nativeCard = createActionCard(
+                PsIconView.ICON_GEAR,
+                isAndroid15Plus ? "系统设置" : "设定 / 原生界面",
+                null,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        dismissImmediate();
+                        if (isAndroid15Plus) {
+                            try {
+                                Intent intent = new Intent(Settings.ACTION_SETTINGS);
+                                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                appContext.startActivity(intent);
+                            } catch (Exception e) {
+                                Log.w(TAG, "Failed to open Android System Settings", e);
+                            }
+                        } else {
+                            PortalSystemHelper.launchStockHome(appContext);
+                        }
+                    }
+                });
+        if (isAndroid15Plus) {
+            LinearLayout.LayoutParams lastCardLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cards.addView(nativeCard, lastCardLp);
+        } else {
+            cards.addView(nativeCard, cardMargins());
 
-        // Card 9 (Bottom): Standalone Android Back button — keeps sidebar open for consecutive backs
-        View backCard = createActionCard(PsIconView.ICON_BACK, "系统返回键", null, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                dispatchBackToUnderlyingApp();
-            }
-        });
-        LinearLayout.LayoutParams lastCardLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cards.addView(backCard, lastCardLp);
+            // Card 9 (Bottom): Standalone Android Back button — hidden on Android 15+ (native gesture nav)
+            View backCard = createActionCard(PsIconView.ICON_BACK, "系统返回键", null, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    dispatchBackToUnderlyingApp();
+                }
+            });
+            LinearLayout.LayoutParams lastCardLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cards.addView(backCard, lastCardLp);
+        }
 
         scroll.addView(cards, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1416,6 +1467,7 @@ final class PortalQuickMenuOverlay {
         static final int ICON_WIFI = 16;
         static final int ICON_LOCK = 17;
         static final int ICON_USB = 18;
+        static final int ICON_TOUCHPAD = 19;
 
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1670,6 +1722,17 @@ final class PortalQuickMenuOverlay {
                     float sq = s * 0.065f;
                     rect.set(rx - sq, ry - sq, rx + sq, ry + sq);
                     canvas.drawRoundRect(rect, sq * 0.3f, sq * 0.3f, fillPaint);
+                    break;
+                }
+                case ICON_TOUCHPAD: {
+                    // Clean monochrome DualSense touchpad icon (rounded rect + bottom split divider)
+                    float pw = s * 0.42f;
+                    float ph = s * 0.32f;
+                    rect.set(cx - pw, cy - ph, cx + pw, cy + ph);
+                    canvas.drawRoundRect(rect, s * 0.11f, s * 0.11f, strokePaint);
+                    float divY = cy + ph * 0.36f;
+                    canvas.drawLine(cx - pw, divY, cx + pw, divY, strokePaint);
+                    canvas.drawLine(cx, divY, cx, cy + ph, strokePaint);
                     break;
                 }
                 default:

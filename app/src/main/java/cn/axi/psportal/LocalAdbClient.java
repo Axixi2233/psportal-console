@@ -631,6 +631,166 @@ final class LocalAdbClient {
         out.flush();
     }
 
+    static final class RawStreamSession {
+        private final Socket raw;
+        private final SSLSocket ssl;
+        private final OutputStream out;
+        private final DataInputStream in;
+        private final int localId;
+        private final int remoteId;
+        private volatile boolean closed;
+
+        RawStreamSession(Socket raw, SSLSocket ssl, OutputStream out, DataInputStream in, int localId, int remoteId) {
+            this.raw = raw;
+            this.ssl = ssl;
+            this.out = out;
+            this.in = in;
+            this.localId = localId;
+            this.remoteId = remoteId;
+        }
+
+        synchronized void writeRaw(byte[] data) throws IOException {
+            if (closed) {
+                throw new IOException("ADB stream closed");
+            }
+            writePacket(out, A_WRTE, localId, remoteId, data);
+            // Drain the matching A_OKAY flow-control ack from adbd
+            while (true) {
+                AdbPacket pkt = readPacket(in);
+                if (pkt.cmd == A_OKAY && pkt.arg1 == localId) {
+                    return;
+                } else if (pkt.cmd == A_WRTE && pkt.arg1 == localId) {
+                    writePacket(out, A_OKAY, localId, remoteId, null);
+                } else if (pkt.cmd == A_CLSE && pkt.arg1 == localId) {
+                    closed = true;
+                    throw new IOException("Remote ADB stream closed");
+                }
+            }
+        }
+
+        boolean isClosed() {
+            return closed;
+        }
+
+        void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try {
+                writePacket(out, A_CLSE, localId, remoteId, null);
+            } catch (Exception ignored) {
+            }
+            if (ssl != null) {
+                try {
+                    ssl.close();
+                } catch (Exception ignored) {
+                }
+            }
+            try {
+                raw.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /**
+     * Requests `adbd` on loopback to restart as root (`root:` service, works on ro.debuggable=1).
+     */
+    static boolean requestRoot(Context context, int port) {
+        if (port <= 0) {
+            return false;
+        }
+        try {
+            RawStreamSession s = openRawStream(context, port, "root:");
+            if (s != null) {
+                s.close();
+                return true;
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "requestRoot on port " + port + ": " + e.getMessage());
+        }
+        return false;
+    }
+
+    /**
+     * Opens a persistent raw binary ADB stream (e.g. `exec:cat > /dev/hidg0`) over loopback ADB.
+     */
+    static RawStreamSession openRawStream(Context context, int port, String service) throws Exception {
+        if (port <= 0) {
+            throw new IOException("无线 ADB 端口未就绪");
+        }
+        LocalAdbKeyStore ks = LocalAdbKeyStore.loadOrCreate(context);
+        SSLContext sslContext = buildSslContext(ks);
+        Socket raw = new Socket();
+        SSLSocket ssl = null;
+        try {
+            raw.connect(new InetSocketAddress("127.0.0.1", port), CONNECT_TIMEOUT_MS);
+            raw.setTcpNoDelay(true);
+            raw.setSoTimeout(READ_TIMEOUT_MS);
+
+            OutputStream plainOut = raw.getOutputStream();
+            DataInputStream plainIn = new DataInputStream(raw.getInputStream());
+
+            writePacket(plainOut, A_CNXN, ADB_VERSION, ADB_MAXDATA, "host::\0".getBytes(StandardCharsets.UTF_8));
+            AdbPacket firstReply = readPacket(plainIn);
+
+            OutputStream out;
+            DataInputStream in;
+            if (firstReply.cmd == A_STLS) {
+                writePacket(plainOut, A_STLS, STLS_VERSION, 0, null);
+                ssl = (SSLSocket) sslContext.getSocketFactory()
+                        .createSocket(raw, "127.0.0.1", port, true);
+                ssl.setTcpNoDelay(true);
+                ssl.setSoTimeout(READ_TIMEOUT_MS);
+                ssl.startHandshake();
+                out = ssl.getOutputStream();
+                in = new DataInputStream(ssl.getInputStream());
+                AdbPacket tlsCnxn = readPacket(in);
+                if (tlsCnxn.cmd != A_CNXN) {
+                    throw new IOException("TLS 握手未收到 CNXN");
+                }
+            } else if (firstReply.cmd == A_AUTH && firstReply.arg0 == ADB_AUTH_TOKEN) {
+                byte[] sig = signAdbToken(ks.privateKey, firstReply.data);
+                writePacket(plainOut, A_AUTH, ADB_AUTH_SIGNATURE, 0, sig);
+                AdbPacket authReply = readPacket(plainIn);
+                if (authReply.cmd != A_CNXN) {
+                    throw new IOException("本地 TCP ADB 密钥未授权");
+                }
+                out = plainOut;
+                in = plainIn;
+            } else if (firstReply.cmd == A_CNXN) {
+                out = plainOut;
+                in = plainIn;
+            } else {
+                throw new IOException("本地无线 ADB 握手失败");
+            }
+
+            int localId = 1;
+            writePacket(out, A_OPEN, localId, 0, (service + "\0").getBytes(StandardCharsets.UTF_8));
+            while (true) {
+                AdbPacket pkt = readPacket(in);
+                if (pkt.cmd == A_OKAY && pkt.arg1 == localId) {
+                    return new RawStreamSession(raw, ssl, out, in, localId, pkt.arg0);
+                } else if (pkt.cmd == A_CLSE && pkt.arg1 == localId) {
+                    throw new IOException("ADB 服务拒绝打开: " + service);
+                }
+            }
+        } catch (Exception e) {
+            if (ssl != null) {
+                try {
+                    ssl.close();
+                } catch (Exception ignored) {
+                }
+            }
+            try {
+                raw.close();
+            } catch (Exception ignored) {
+            }
+            throw e;
+        }
+    }
+
     private static AdbPacket readPacket(DataInputStream in) throws IOException {
         byte[] hdrBytes = new byte[24];
         in.readFully(hdrBytes);
